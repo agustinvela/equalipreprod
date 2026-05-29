@@ -1,0 +1,119 @@
+Using browser session � uid=2  db='githubbarbussaccount-brbss-odoo-main-11887618'
+
+============================================================
+COMPANIES
+============================================================
+  id=   1  BARBUSS (BA) S.A.
+  id=   2  BARBUSS (GLOBAL) S.A.
+  id=   3  BARBUSS (SCL) SPA
+  id=   4  BARBUSS (AND) S.A.S.
+  id=   5  BARBUSS DF
+  id=   6  BARBUSS SP CONSULTORIA EM SEGUROS LTDA
+  id=   7  BARBUSS Europe BVBA
+  id=   8  Barbuss (UK) Ltd
+  id=   9  BARBUSS-Africa (Pty) Ltd.
+  id=  10  BARBUSS LIQUIDADORES OFICIALES DE SEGUROS LIMITADA
+  id= 108  BROWNE Y CIA SA
+
+============================================================
+JOURNALS  (type=sale)
+============================================================
+  company=  1 (BARBUSS (BA) S.A.             )  journal_id= 101  Venta Electr�nica
+  company=  1 (BARBUSS (BA) S.A.             )  journal_id= 103  Venta Expo
+  company=  1 (BARBUSS (BA) S.A.             )  journal_id= 104  Venta Manual
+  company=  1 (BARBUSS (BA) S.A.             )  journal_id= 150  Venta manual afip
+  company=  1 (BARBUSS (BA) S.A.             )  journal_id= 183  [NO TOCAR] Venta Electr�nica - No AFIP
+  company=  1 (BARBUSS (BA) S.A.             )  journal_id= 201  Venta Expo - No conectado ARCA
+  company=  2 (BARBUSS (GLOBAL) S.A.         )  journal_id=  75  Point of Sale
+  company=  2 (BARBUSS (GLOBAL) S.A.         )  journal_id= 119  A/R inicial GLOBAL _ UY
+  company=  2 (BARBUSS (GLOBAL) S.A.         )  journal_id= 135  Nota de D�bito
+  company=  2 (BARBUSS (GLOBAL) S.A.         )  journal_id= 136  Exterior (copia)
+  company=  2 (BARBUSS (GLOBAL) S.A.         )  journal_id= 198  Customer Invoices
+  company=  3 (BARBUSS (SCL) SPA             )  journal_id=  35  Customer Invoices
+  company=  3 (BARBUSS (SCL) SPA             )  journal_id= 176  Manual SII
+  company=  4 (BARBUSS (AND) S.A.S.          )  journal_id=  28  Customer Invoices
+  company=  4 (BARBUSS (AND) S.A.S.          )  journal_id=  72  Point of Sale
+  company=  4 (BARBUSS (AND) S.A.S.          )  journal_id= 117  A/R inicial AND
+  company=  4 (BARBUSS (AND) S.A.S.          )  journal_id= 121  Nota de D�bito
+  company=  4 (BARBUSS (AND) S.A.S.          )  journal_id= 151  Gastos de terceros
+  company=  5 (BARBUSS DF                    )  journal_id=  20  Customer Invoices
+  company=  5 (BARBUSS DF                    )  journal_id= 118  A/R inicial DF
+  company=  6 (BARBUSS SP CONSULTORIA EM SEGU)  journal_id=  81  Customer Invoices
+  company=  6 (BARBUSS SP CONSULTORIA EM SEGU)  journal_id=  87  Point of Sale
+  company=  6 (BARBUSS SP CONSULTORIA EM SEGU)  journal_id= 111  A/R inicial SP
+  company=  7 (BARBUSS Europe BVBA           )  journal_id=  49  Customer Invoices
+  company=  7 (BARBUSS Europe BVBA           )  journal_id=  73  Point of Sale
+  company=  8 (Barbuss (UK) Ltd              )  journal_id=  56  Customer Invoices
+  company=  8 (Barbuss (UK) Ltd              )  journal_id=  76  Point of Sale
+  company=  9 (BARBUSS-Africa (Pty) Ltd.     )  journal_id=  42  Customer Invoices
+  company=  9 (BARBUSS-Africa (Pty) Ltd.     )  journal_id=  71  Point of Sale
+  company=  9 (BARBUSS-Africa (Pty) Ltd.     )  journal_id= 107  A/R inicial AF
+  company= 10 (BARBUSS LIQUIDADORES OFICIALES)  journal_id= 163  Customer Invoices
+  company= 10 (BARBUSS LIQUIDADORES OFICIALES)  journal_id= 180  Customer Invoices (copia)
+  company=108 (BROWNE Y CIA SA               )  journal_id= 191  Ventas Preimpreso
+  company=108 (BROWNE Y CIA SA               )  journal_id= 200  Ventas exterior
+
+============================================================
+ACCOUNTS  (account_type = income / income_other)
+============================================================
+  company=  1 (BARBUSS (BA) S.A.             )  account_id=   77  [4.1.1.01.010] Venta de mercader�a
+  company=  1 (BARBUSS (BA) S.A.             )  account_id=   79  [4.2.1.01.010] Intereses ganados
+  company=  1 (BARBUSS (BA) S.A.             )  account_id=   80  [4.2.1.01.020] Diferencias de cambio
+  company=  1 (BARBUSS (BA) S.A.             )  account_id=   81  [4.2.1.01.030] Ajuste por redondeo
+  company=  1 (BARBUSS (BA) S.A.             )  account_id=   82  [4.3.1.01.010] Resultado venta bienes de uso
+  company=  1 (BARBUSS (BA) S.A.             )  account_id=   83  [4.3.1.01.020] Recupero de gastos
+  company=  1 (BARBUSS (BA) S.A.             )  account_id=   84  [4.3.1.01.030] Aportes no reeombolsables (subsidios)
+  company=  1 (BARBUSS (BA) S.A.             )  account_id=   78  [40000001] Venta de servicios
+  company=  1 (BARBUSS (BA) S.A.             )  account_id= 4900  [42101020] Ingreso x Diferencia de Cambio
+  company=  1 (BARBUSS (BA) S.A.             )  account_id= 4905  [70000110] Various Income (copia)
+  company=  1 (BARBUSS (BA) S.A.             )  account_id= 5081  [70000400] Resultado venta bienes de uso
+  company=  1 (BARBUSS (BA) S.A.             )  account_id= 5082  [70000800] Diferencia de cambio - Ingresos
+  company=  1 (BARBUSS (BA) S.A.             )  account_id= 5083  [70000803] Resultado financiero - Ingresos
+  company=  1 (BARBUSS (BA) S.A.             )  account_id= 2837  [70000805] Cesion de Derechos
+  company=  1 (BARBUSS (BA) S.A.             )  account_id= 4820  [70000816] Cesion de Derechos (copia)
+  company=  2 (BARBUSS (GLOBAL) S.A.         )  account_id=  369  [116320] Ingresos percibidos por adelantado
+  company=  2 (BARBUSS (GLOBAL) S.A.         )  account_id=  370  [116330] Ingresos diferidos
+  company=  2 (BARBUSS (GLOBAL) S.A.         )  account_id=  386  [123120] Intereses percibidos por adelantado
+  company=  2 (BARBUSS (GLOBAL) S.A.         )  account_id=  447  [40000000] Ventas Exentas
+  company=  2 (BARBUSS (GLOBAL) S.A.         )  account_id= 4880  [40000002] Intercompany fees
+  company=  2 (BARBUSS (GLOBAL) S.A.         )  account_id=  446  [410000] Ingresos Operativos (def)
+  company=  2 (BARBUSS (GLOBAL) S.A.         )  account_id=  448  [410200] Ventas Tasa B�sica
+  company=  2 (BARBUSS (GLOBAL) S.A.         )  account_id=  449  [410300] Ventas Tasa M�nima
+  company=  2 (BARBUSS (GLOBAL) S.A.         )  account_id=  450  [410400] Ventas por Exportaciones
+  company=  2 (BARBUSS (GLOBAL) S.A.         )  account_id=  451  [420100] Ventas extraordinarias
+  company=  2 (BARBUSS (GLOBAL) S.A.         )  account_id=  452  [430100] Intereses ganados
+  company=  2 (BARBUSS (GLOBAL) S.A.         )  account_id=  454  [430300] Descuentos Obtenidos
+  company=  2 (BARBUSS (GLOBAL) S.A.         )  account_id= 4294  [70000100] Ventas Muebles y Utiles (copia)
+  company=  2 (BARBUSS (GLOBAL) S.A.         )  account_id= 5116  [70000200] Investment income from subsidiaries
+  company=  2 (BARBUSS (GLOBAL) S.A.         )  account_id= 3295  [70000400] Ventas Muebles y Utiles
+  company=  2 (BARBUSS (GLOBAL) S.A.         )  account_id= 3296  [70000800] Diferencias de Cambio
+  company=  2 (BARBUSS (GLOBAL) S.A.         )  account_id= 3297  [70000803] Intereses
+  company=  2 (BARBUSS (GLOBAL) S.A.         )  account_id= 3298  [70000804] Dividendos
+  company=  2 (BARBUSS (GLOBAL) S.A.         )  account_id= 3299  [70000805] Descuentos Obtenidos
+  company=  2 (BARBUSS (GLOBAL) S.A.         )  account_id= 5702  [999001] Cash Difference Gain
+  company=  3 (BARBUSS (SCL) SPA             )  account_id= 1027  [310110] Ingresos por Consultor�a
+  company=  3 (BARBUSS (SCL) SPA             )  account_id= 1028  [310115] Ventas de Productos
+  company=  3 (BARBUSS (SCL) SPA             )  account_id= 6808  [310122] National/International Ticket Sales and/or Unaffected Commissions
+  company=  3 (BARBUSS (SCL) SPA             )  account_id= 1030  [310125] Ventas de Exportaci�n
+  company=  3 (BARBUSS (SCL) SPA             )  account_id= 1031  [310130] Comisiones Percibidas por Ventas
+  company=  3 (BARBUSS (SCL) SPA             )  account_id= 1032  [320210] Utilidad Venta Activo Fijo
+  company=  3 (BARBUSS (SCL) SPA             )  account_id= 1033  [320220] Intereses Percibidos Sobre Pr�stamos Otorgados
+  company=  3 (BARBUSS (SCL) SPA             )  account_id= 1034  [320225] Arriendos ganados, obtenidos, percibidos
+  company=  3 (BARBUSS (SCL) SPA             )  account_id= 1035  [320230] Descuentos ganados, obtenidos, percibidos
+  company=  3 (BARBUSS (SCL) SPA             )  account_id= 1036  [320235] Intereses sobre Inversiones
+  company=  3 (BARBUSS (SCL) SPA             )  account_id= 1037  [320240] Ganancia Venta de Acciones
+  company=  3 (BARBUSS (SCL) SPA             )  account_id= 1038  [320245] Recupero de Rezagos
+  company=  3 (BARBUSS (SCL) SPA             )  account_id= 1039  [320250] Recupero de Deudores Incobrables
+  company=  3 (BARBUSS (SCL) SPA             )  account_id= 1040  [320255] Donaciones obtenidas, ganandas, percibidas
+  company=  3 (BARBUSS (SCL) SPA             )  account_id= 1041  [320260] Ganancia Venta Inversiones Permanentes
+  company=  3 (BARBUSS (SCL) SPA             )  account_id= 1042  [320265] Diferencia tipo de cambio
+
+STDERR:
+Traceback (most recent call last):
+  File "C:\Users\agustin.vela_barbuss\OneDrive - hdi.com.ar\Documentos\equali\equali pre prod\check_odoo_map.py", line 148, in <module>
+    print(f"  company={co_id:>3} ({co_name[:30]:<30})  account_id={a['id']:>5}  [{a['code']}] {a['name']}")
+    ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\encodings\cp1252.py", line 19, in encode
+    return codecs.charmap_encode(input,self.errors,encoding_table)[0]
+           ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+UnicodeEncodeError: 'charmap' codec can't encode character '\u0155' in position 76: character maps to <undefined>

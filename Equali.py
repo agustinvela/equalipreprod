@@ -6,9 +6,10 @@ import time
 import requests
 import json
 import os
+import base64
 from psycopg2.extras import execute_values, execute_batch
 from psycopg2 import pool
-from datetime import datetime
+from datetime import datetime, timedelta
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -431,6 +432,867 @@ def send_scl_invoice_notification(request_data):
         return False
 
 # =============================================================================
+# ODOO 17 CLOUD INTEGRATION
+# =============================================================================
+
+class _OdooClient:
+    """Minimal Odoo 17 JSON-RPC client using API-key authentication."""
+
+    def __init__(self, url, db, username, api_key):
+        self.url = url.rstrip("/")
+        self.db = db
+        self.username = username
+        self.api_key = api_key
+        self.uid = None
+        self._request_id = 0
+
+    def _jsonrpc(self, service, method, args):
+        """Send a JSON-RPC request to the Odoo server."""
+        self._request_id += 1
+        payload = {
+            "jsonrpc": "2.0",
+            "method": "call",
+            "params": {
+                "service": service,
+                "method": method,
+                "args": args,
+            },
+            "id": self._request_id,
+        }
+        resp = requests.post(
+            f"{self.url}/jsonrpc",
+            json=payload,
+            headers={"Content-Type": "application/json"},
+            timeout=30,
+        )
+        resp.raise_for_status()
+        result = resp.json()
+        if result.get("error"):
+            err = result["error"]
+            # Extract readable message from Odoo error structure
+            err_data = err.get("data", {})
+            err_msg = err_data.get("message") or err.get("message", str(err))
+            err_name = err_data.get("name", "")
+            raise Exception(f"Odoo: {err_name}: {err_msg}" if err_name else f"Odoo: {err_msg}")
+        return result.get("result")
+
+    def authenticate(self):
+        """Authenticate and store uid. Uses API key as password."""
+        self.uid = self._jsonrpc("common", "authenticate", [
+            self.db, self.username, self.api_key, {}
+        ])
+        if not self.uid:
+            raise Exception("Odoo authentication failed. Check credentials.")
+        return self.uid
+
+    def execute_kw(self, model, method, args, kwargs=None):
+        """Execute a method on an Odoo model."""
+        if self.uid is None:
+            self.authenticate()
+        return self._jsonrpc("object", "execute_kw", [
+            self.db, self.uid, self.api_key,
+            model, method, args, kwargs or {}
+        ])
+
+    def create_invoice(self, partner_id, invoice_date, currency_id, journal_id,
+                       invoice_line_vals, move_type="out_invoice", ref=None,
+                       company_id=None, extra_vals=None):
+        """Create a draft invoice (account.move) in Odoo."""
+        vals = {
+            "move_type": move_type,
+            "partner_id": partner_id,
+            "invoice_date": str(invoice_date) if invoice_date else False,
+            "currency_id": currency_id,
+            "journal_id": journal_id,
+            "invoice_line_ids": [(0, 0, line) for line in invoice_line_vals],
+        }
+        if ref:
+            vals["ref"] = ref
+        if company_id:
+            vals["company_id"] = company_id
+        if extra_vals:
+            vals.update(extra_vals)
+        ctx = {}
+        if company_id:
+            ctx["allowed_company_ids"] = [company_id]
+        return self.execute_kw("account.move", "create", [vals], {"context": ctx} if ctx else None)
+
+    def attach_file(self, move_id, filename, file_bytes, company_id=None):
+        """Attach a file to an account.move in Odoo via ir.attachment."""
+        vals = {
+            "name": filename,
+            "res_model": "account.move",
+            "res_id": move_id,
+            "datas": base64.b64encode(file_bytes).decode(),
+            "type": "binary",
+        }
+        ctx = {"allowed_company_ids": [company_id]} if company_id else {}
+        return self.execute_kw("ir.attachment", "create", [vals], {"context": ctx} if ctx else None)
+
+    def read_invoice(self, move_id, fields=None):
+        """Read an invoice by its ID."""
+        if fields is None:
+            fields = ["name", "state", "payment_state", "amount_total", "amount_residual"]
+        result = self.execute_kw("account.move", "read", [[move_id]], {"fields": fields})
+        return result[0] if result else None
+
+    def search_read_invoices(self, domain, fields=None, limit=100):
+        """Search and read invoices matching a domain."""
+        if fields is None:
+            fields = ["id", "name", "state", "payment_state", "amount_total"]
+        return self.execute_kw("account.move", "search_read", [domain],
+                               {"fields": fields, "limit": limit})
+
+    def get_currency_id(self, currency_name):
+        """Look up a currency ID by its name (e.g., 'USD')."""
+        result = self.execute_kw("res.currency", "search", [[["name", "=", currency_name]]])
+        return result[0] if result else False
+
+    def get_document_type_id(self, name_ilike, company_id=None):
+        """Look up an l10n_latam.document.type ID by partial name match. Returns ID or None."""
+        ctx = {"allowed_company_ids": [company_id]} if company_id else {}
+        for term in [name_ilike, name_ilike.replace("exportacion", "exportación")]:
+            result = self.execute_kw(
+                "l10n_latam.document.type", "search",
+                [[["name", "ilike", term]]],
+                {"limit": 1, "context": ctx}
+            )
+            if result:
+                return result[0]
+        return None
+
+    def get_product_id(self, default_code=None, name_ilike=None, company_id=None):
+        """Look up a product by code or partial name. Returns (id, name) or (None, None)."""
+        ctx = {"allowed_company_ids": [company_id]} if company_id else {}
+        if default_code:
+            result = self.execute_kw(
+                "product.product", "search_read",
+                [[["default_code", "=", default_code]]],
+                {"fields": ["id", "name"], "limit": 1, "context": ctx}
+            )
+            if result:
+                return result[0]["id"], result[0]["name"]
+        if name_ilike:
+            result = self.execute_kw(
+                "product.product", "search_read",
+                [[["name", "ilike", name_ilike]]],
+                {"fields": ["id", "name"], "limit": 1, "context": ctx}
+            )
+            if result:
+                return result[0]["id"], result[0]["name"]
+        return None, None
+
+    def get_analytic_account_id(self, name_ilike=None, code=None, company_id=None):
+        """Look up an account.analytic.account ID by code + name, code only, or name only."""
+        ctx = {"allowed_company_ids": [company_id]} if company_id else {}
+        if code and name_ilike:
+            result = self.execute_kw("account.analytic.account", "search",
+                                     [[["code", "=", code], ["name", "ilike", name_ilike]]],
+                                     {"limit": 1, "context": ctx})
+            if result:
+                return result[0]
+        if code:
+            result = self.execute_kw("account.analytic.account", "search",
+                                     [[["code", "=", code]]], {"limit": 1, "context": ctx})
+            if result:
+                return result[0]
+        if name_ilike:
+            result = self.execute_kw("account.analytic.account", "search",
+                                     [[["name", "ilike", name_ilike]]], {"limit": 1, "context": ctx})
+            if result:
+                return result[0]
+        return None
+
+    def search_partner(self, client_name, vat=None, company_id=None):
+        """Search res.partner by name (ilike) or VAT. Returns partner ID or None.
+
+        If company_id is provided, only returns partners compatible with that
+        company (partner.company_id = company_id OR partner.company_id = False).
+        """
+        if not client_name and not vat:
+            return None
+        # Company filter: partner must belong to same company or be shared
+        co_filter = []
+        if company_id:
+            co_filter = ["|", ["company_id", "=", company_id], ["company_id", "=", False]]
+        # Try exact VAT match first (most reliable)
+        if vat:
+            clean_vat = vat.strip().replace("-", "").replace(" ", "")
+            if clean_vat:
+                domain = [["vat", "=", clean_vat], ["is_company", "=", True]] + co_filter
+                ids = self.execute_kw("res.partner", "search", [domain], {"limit": 1})
+                if ids:
+                    return ids[0]
+        # Try exact name match
+        if client_name:
+            name = client_name.strip()
+            domain = [["name", "=ilike", name], ["is_company", "=", True]] + co_filter
+            ids = self.execute_kw("res.partner", "search", [domain], {"limit": 1})
+            if ids:
+                return ids[0]
+            # Try partial name match with progressive fallback.
+            # Strip punctuation so tokens like 'S.A.' or 'S.A' become 'SA' and get
+            # dropped by the length filter — they cause false negatives because
+            # some Odoo records store the same name without punctuation.
+            # Suffixes like '-Belgium-' may exist in the submitted name but not in
+            # Odoo, so we retry dropping tokens from the right until we get a hit.
+            parts = []
+            for p in name.split():
+                cleaned = re.sub(r"[^\w]", "", p, flags=re.UNICODE)
+                if len(cleaned) > 3:
+                    parts.append(cleaned)
+            while parts:
+                domain = [["is_company", "=", True]] + [["name", "ilike", p] for p in parts] + co_filter
+                ids = self.execute_kw("res.partner", "search", [domain], {"limit": 1})
+                if ids:
+                    return ids[0]
+                parts.pop()
+        return None
+
+
+# --- Odoo Configuration ---
+
+# Staging Odoo IDs — per-company mapping (multi-company instance)
+# partner_id=2287 is a fallback test partner; real flow resolves by client name dynamically.
+# product_id removed — causes cross-company conflicts in multi-company setup.
+# Each region maps to its own Odoo company with matching journal + account + company_id.
+ODOO_ENTITY_MAP = {
+    "global": {"company_id": 2,  "partner_id": 2287, "journal_id": 75,  "account_id": 447},   # BARBUSS (GLOBAL) S.A. – Exterior (es_AR) / Ventas Exentas
+    "scl":    {"company_id": 3,  "partner_id": 2287, "journal_id": 35,  "account_id": 1027},  # BARBUSS (SCL) SPA – INV / Ingresos por Consultoría
+    "and":    {"company_id": 4,  "partner_id": 2287, "journal_id": 28,  "account_id": 710},   # BARBUSS (AND) S.A.S. – INV / Asesorías
+    "df":     {"company_id": 5,  "partner_id": 2287, "journal_id": 20,  "account_id": 521, "tpe_account_id": 4225},   # BARBUSS DF – INV / Ventas y/o servicios gravados; TPE → 21110600 Third Party Expense DF
+    "ba":     {"company_id": 1,  "partner_id": 2287, "journal_id": 101, "account_id": 78},    # BARBUSS (BA) S.A. – Venta Electrónica / Venta de servicios
+    "liq":    {"company_id": 10, "partner_id": 2287, "journal_id": 163, "account_id": 4463, "currency": "UF"},  # BARBUSS LIQUIDADORES – INV / Ingresos por Consultoría; amounts in UF
+}
+
+# Maps Suite form's recovery_group free-text values to ODOO_ENTITY_MAP keys.
+# Normalisation: strip + lower before lookup.
+SUITE_RECOVERY_GROUP_MAP = {
+    "global":       "global",
+    "scl":          "scl",
+    "and":          "and",
+    "anr":          "and",   # ANR shares AND entity in Odoo
+    "df":           "df",
+    "ba":           "ba",
+    "liquidadores": "liq",
+    "liq":          "liq",
+    "sar":          "global",
+    "lon":          "global",
+    "af":           "global",
+    "sp":           "ba",
+}
+
+# TODO: Map Equali currency strings to Odoo res.currency names
+ODOO_CURRENCY_MAP = {
+    "USD": "USD",
+    "EUR": "EUR",
+    "ARS": "ARS",
+    "CLP": "CLP",
+    "COP": "COP",
+    "MXN": "MXN",
+    "BRL": "BRL",
+    "ZAR": "ZAR",
+    "GBP": "GBP",
+    "UF": "UF",
+    "CLF": "CLF",
+}
+
+
+def get_odoo_client():
+    """Get an authenticated Odoo client instance. Returns None if not configured."""
+    try:
+        # Try st.secrets first, fall back to env vars
+        try:
+            url = st.secrets["odoo"]["url"]
+            db = st.secrets["odoo"]["db"]
+            username = st.secrets["odoo"]["username"]
+            api_key = st.secrets["odoo"]["api_key"]
+        except (KeyError, FileNotFoundError):
+            url = os.getenv("ODOO_URL", "")
+            db = os.getenv("ODOO_DB", "")
+            username = os.getenv("ODOO_USERNAME", "")
+            api_key = os.getenv("ODOO_API_KEY", "")
+
+        if not all([url, db, username, api_key]):
+            return None
+
+        client = _OdooClient(url, db, username, api_key)
+        client.authenticate()
+        return client
+    except Exception as e:
+        st.warning(f"Odoo connection failed: {e}")
+        return None
+
+
+def push_invoice_to_odoo(region, request_data, local_record_id, attachments=None):
+    """Push an invoice request to Odoo as a draft invoice.
+
+    The partner (customer) is resolved dynamically from request_data:
+      1. Search Odoo res.partner by VAT/CUIT (from 'invoice_to' field)
+      2. Search by client name (exact, then partial)
+      3. Fall back to the default partner_id in ODOO_ENTITY_MAP
+
+    Returns the Odoo account.move ID on success, or None on failure/skip.
+    """
+    entity = ODOO_ENTITY_MAP.get(region, {})
+    default_partner_id = entity.get("partner_id")
+    journal_id = entity.get("journal_id")
+    account_id = entity.get("account_id")
+    tpe_account_id = entity.get("tpe_account_id")
+    company_id = entity.get("company_id")
+
+    # Skip if journal is not configured
+    if not journal_id:
+        st.toast(f"⚠️ Odoo skip [{region.upper()}]: no journal configured", icon="⚠️")
+        return None
+
+    client = get_odoo_client()
+    if client is None:
+        st.toast(f"⚠️ Odoo skip [{region.upper()}]: could not connect to Odoo", icon="⚠️")
+        return None
+
+    try:
+        # --- Resolve partner dynamically from request data ---
+        # Collect client name and VAT/CUIT from the various field names used across regions
+        client_name = None
+        client_vat = None
+        for name_field in ["invoice_to", "invoice_to_name", "cliente", "cliente_tpe"]:
+            val = request_data.get(name_field)
+            if val and val != "N/A":
+                client_name = str(val).strip()
+                break
+        for vat_field in ["invoice_to", "cliente_cuit"]:
+            val = request_data.get(vat_field, "")
+            # Extract CUIT-like numbers (11+ digits) from the field value
+            digits = re.findall(r'\d{2,}', str(val).replace("-", ""))
+            joined = "".join(digits)
+            if len(joined) >= 11:
+                client_vat = joined
+                break
+
+        st.toast(f"🔍 Searching partner: name='{client_name}', vat={client_vat}, company_id={company_id}", icon="🔍")
+        partner_id = client.search_partner(client_name, vat=client_vat, company_id=company_id)
+        if not partner_id:
+            # Partner not found compatible with this company — check if it exists in another company
+            wrong_company_partner = None
+            if client_name or client_vat:
+                no_filter_id = client.search_partner(client_name, vat=client_vat, company_id=None)
+                if no_filter_id:
+                    try:
+                        p_info = client.execute_kw("res.partner", "read", [[no_filter_id]],
+                            {"fields": ["name", "company_id"]})
+                        if p_info:
+                            wrong_company_partner = p_info[0]
+                    except Exception:
+                        pass
+            if wrong_company_partner:
+                wrong_co = wrong_company_partner.get("company_id")
+                msg = (f"Partner '{wrong_company_partner.get('name')}' (id={no_filter_id}) "
+                       f"exists in Odoo but belongs to company {wrong_co}, not company {company_id} ({region.upper()}). "
+                       f"Fix the partner's company in Odoo (set to '{region.upper()}' or shared/False).")
+            else:
+                msg = f"No partner found in Odoo for name='{client_name}', vat={client_vat} in company {company_id} ({region.upper()})."
+            st.toast(f"⚠️ Odoo skip [{region.upper()}]: {msg}", icon="⚠️")
+            st.warning(f"Odoo skip [{region.upper()}]: {msg}")
+            return None
+
+        # Diagnostic: show resolved partner details
+        try:
+            p_info = client.execute_kw("res.partner", "read", [[partner_id]], {"fields": ["name", "company_id", "parent_id"]})
+            if p_info:
+                p = p_info[0]
+                st.toast(f"🔍 Using partner: id={partner_id}, name={p.get('name')}, company_id={p.get('company_id')}, parent={p.get('parent_id')}", icon="🔍")
+        except Exception:
+            pass
+
+        # --- Resolve currency ---
+        # Priority: explicit request_data["currency"] > entity default > "USD"
+        currency_name = request_data.get("currency") or entity.get("currency") or "USD"
+        odoo_currency_name = ODOO_CURRENCY_MAP.get(currency_name, currency_name)
+        currency_id = client.get_currency_id(odoo_currency_name)
+        if not currency_id:
+            currency_id = client.get_currency_id("USD")  # fallback
+
+        # --- Detect credit note early so amount logic can be skipped ---
+        service_type_upper = str(request_data.get("service_type", "")).upper()
+        is_credit_note = service_type_upper in ("CREDIT NOTE", "NOTA DE CREDITO", "NOTA DE CRÉDITO")
+
+        # --- Build invoice line(s) ---
+        lines = []
+        amount = 0.0
+        detected_currency = None
+        # BA: monto_facturar first, fall back to monto_recuperado; global uses barbuss_fees/recovered_amount
+        amount_fields = (
+            ["monto_facturar", "monto_recuperado", "barbuss_fees", "recovered_amount",
+             "monto_honorarios_uf", "honorarios_recupero", "monto_adelanto"]
+            if region == "ba"
+            else ["barbuss_fees", "recovered_amount", "monto_recuperado",
+                  "monto_facturar", "monto_honorarios_uf", "honorarios_recupero",
+                  "honorarios_claims_coordination", "servicios_liability", "monto_adelanto"]
+        )
+        for field in amount_fields:
+            raw = request_data.get(field)
+            if raw and str(raw).strip().upper() not in ("", "N/A", "NO"):
+                try:
+                    raw_str = str(raw).strip()
+                    # Detect currency code embedded in the value (e.g. "1000 COP", "USD 500")
+                    cur_match = re.search(r'\b([A-Za-z]{3})\b', raw_str)
+                    if cur_match and cur_match.group(1).upper() in ODOO_CURRENCY_MAP:
+                        detected_currency = cur_match.group(1).upper()
+                    # Strip currency text and non-numeric chars
+                    cleaned = re.sub(r'[^\d.,]', '', raw_str)
+                    # Disambiguate thousands vs decimal separators by which comes last.
+                    # US/EN: "5,000.00" → last sep is '.' → strip commas only
+                    # European: "1.500,50" → last sep is ',' → strip dots, comma→dot
+                    if ',' in cleaned and '.' in cleaned:
+                        last_comma = cleaned.rfind(',')
+                        last_dot = cleaned.rfind('.')
+                        if last_dot > last_comma:
+                            # US format: comma is thousands separator
+                            cleaned = cleaned.replace(',', '')
+                        else:
+                            # European format: dot is thousands separator
+                            cleaned = cleaned.replace('.', '').replace(',', '.')
+                    elif ',' in cleaned:
+                        cleaned = cleaned.replace(',', '.')
+                    amount = float(cleaned)
+                except (ValueError, TypeError):
+                    pass
+                if amount > 0:
+                    break
+
+        # Override currency if detected from amount field text
+        if detected_currency:
+            odoo_cur = ODOO_CURRENCY_MAP.get(detected_currency, detected_currency)
+            new_cid = client.get_currency_id(odoo_cur)
+            if new_cid:
+                currency_id = new_cid
+
+        if amount > 0 or is_credit_note:
+            line_vals = {
+                "name": f"Invoice - Ref: {request_data.get('our_ref', 'N/A')} [{region.upper()}]",
+                "quantity": 1,
+                "price_unit": 0.0 if is_credit_note else amount,
+            }
+            if account_id:
+                line_vals["account_id"] = account_id
+            if region == "global" and (str(request_data.get("service_type", "")).upper() == "RECOVERY" or is_credit_note):
+                product_id, product_name_odoo = client.get_product_id(name_ilike="Honorarios profesionales por gestión de recupero", company_id=company_id)
+                if product_id:
+                    line_vals["product_id"] = product_id
+                    line_vals["name"] = product_name_odoo
+                _ref_for_analytic = next(
+                    (str(r).strip() for r in [
+                        request_data.get("scl_ref"),
+                        request_data.get("our_ref"),
+                        request_data.get("nuestra_referencia"),
+                        request_data.get("referencia_barbuss"),
+                    ] if r and str(r).strip() and str(r).strip() != "N/A"),
+                    ""
+                )
+                _ref_prefix = _ref_for_analytic.split("-")[0].upper() if _ref_for_analytic else ""
+                analytic_id = None
+                if _ref_prefix:
+                    analytic_id = client.get_analytic_account_id(code="LR", name_ilike=f"a. Legal Recovery {_ref_prefix}", company_id=company_id)
+                if not analytic_id:
+                    analytic_id = client.get_analytic_account_id(code="LR", name_ilike="a. Legal Recovery", company_id=company_id)
+                if analytic_id:
+                    line_vals["analytic_distribution"] = {str(analytic_id): 100}
+            if region == "scl" and str(request_data.get("service_type", "")).upper() in ("FACTURA", "NOTA DE CREDITO", "FACTURA DE VENTA"):
+                scl_product_id, scl_product_name_odoo = client.get_product_id(name_ilike="Honorarios profesionales por gestión de recupero", company_id=company_id)
+                if scl_product_id:
+                    line_vals["product_id"] = scl_product_id
+                    line_vals["name"] = scl_product_name_odoo
+            if region == "ba":
+                servicio = str(request_data.get("servicio_facturar", "")).strip()
+                if servicio:
+                    product_name = re.sub(r'^\(\d+\)\s*', '', servicio)
+                    ba_product_id, ba_product_name_odoo = client.get_product_id(name_ilike=product_name, company_id=company_id)
+                    if ba_product_id:
+                        line_vals["product_id"] = ba_product_id
+                        line_vals["name"] = ba_product_name_odoo
+            if region == "and":
+                def _and_populated(v):
+                    s = str(v or "").strip().upper()
+                    return bool(s) and s not in ("NO", "N/A", "N\\A")
+                _rec   = _and_populated(request_data.get("honorarios_recupero"))
+                _clm   = _and_populated(request_data.get("honorarios_claims_coordination"))
+                _liab  = _and_populated(request_data.get("servicios_liability"))
+                # If more than one field populated, fall back to recovery
+                _case  = "recovery" if (_rec or (_rec + _clm + _liab) > 1) else ("claims" if _clm else ("liability" if _liab else "recovery"))
+                if _case == "recovery":
+                    _pid, _pname = client.get_product_id(name_ilike="Honorarios profesionales por gestión de recupero", company_id=company_id)
+                    _analytic_name = "a. Legal Recovery AND"
+                elif _case == "claims":
+                    _pid, _pname = client.get_product_id(name_ilike="Honorarios profesionales por ajuste / liquidación de siniestro", company_id=company_id)
+                    _analytic_name = "b. Claim Coordination AND"
+                else:  # liability
+                    _pid, _pname = client.get_product_id(name_ilike="Honorarios profesionales por gestión de siniestro", company_id=company_id)
+                    _analytic_name = "b. Liability AND"
+                if _pid:
+                    line_vals["product_id"] = _pid
+                    line_vals["name"] = _pname
+                _and_analytic = client.get_analytic_account_id(name_ilike=_analytic_name, company_id=company_id)
+                if _and_analytic:
+                    line_vals["analytic_distribution"] = {str(_and_analytic): 100}
+            if region == "df":
+                _df_pid, _df_pname = client.get_product_id(name_ilike="Honorarios profesionales por gestión de recupero", company_id=company_id)
+                if _df_pid:
+                    line_vals["product_id"] = _df_pid
+                    line_vals["name"] = _df_pname
+                _df_analytic = client.get_analytic_account_id(name_ilike="[LR] a. Legal Recovery DF", company_id=company_id)
+                if _df_analytic:
+                    line_vals["analytic_distribution"] = {str(_df_analytic): 100}
+            lines.append(line_vals)
+
+        # --- Third-party expenses (TPE / Gastos de terceros) ---
+        # When the request includes TPE info, append an additional invoice line
+        # describing those expenses and (when available) charge the advance amount.
+        tpe_narration_html = ""
+        if str(request_data.get("incluye_gastos_terceros", "")).upper() == "SI" or request_data.get("cliente_tpe") or str(request_data.get("tpe", "")).upper() == "YES":
+            tpe_fields = [
+                ("Cliente (TPE)",          request_data.get("cliente_tpe")),
+                ("Tipo de proceso",        request_data.get("tipo_proceso_tpe") or request_data.get("tipo_proceso")),
+                ("Nuestra referencia",     request_data.get("nuestra_referencia_tpe")),
+                ("Siniestro",              request_data.get("siniestro_tpe")),
+                ("Póliza",                 request_data.get("poliza_tpe")),
+                ("Proveedor del servicio", request_data.get("nombre_proveedor_tpe") or request_data.get("nombre_proveedor")),
+                ("Monto del adelanto",     request_data.get("monto_adelanto")),
+                ("Oponente",               request_data.get("nombre_oponente_tpe") or request_data.get("nombre_oponente")),
+                ("Gasto a",                request_data.get("gasto_pagar_o_reintegrar")),
+                ("Comentarios (TPE)",      request_data.get("comentarios_tpe")),
+            ]
+            tpe_rows = [(label, str(val).strip()) for label, val in tpe_fields
+                        if val and str(val).strip() and str(val).strip().upper() != "N/A"]
+            is_global_tpe = str(request_data.get("tpe", "")).upper() == "YES"
+            if tpe_rows or is_global_tpe:
+                # Multi-line description for the invoice line
+                tpe_desc_lines = ["Gastos de terceros incluidos:"] + [f"  - {l}: {v}" for l, v in tpe_rows]
+                # Parse advance/TPE amount — global uses 'tpe_amount', others use 'monto_adelanto'
+                adv = 0.0
+                for amt_field in ["monto_adelanto", "tpe_amount"]:
+                    raw_adv = str(request_data.get(amt_field, "")).strip()
+                    if raw_adv and raw_adv.upper() not in ("", "N/A"):
+                        cleaned = re.sub(r'[^\d.,]', '', raw_adv)
+                        if ',' in cleaned and '.' in cleaned:
+                            if cleaned.rfind('.') > cleaned.rfind(','):
+                                cleaned = cleaned.replace(',', '')
+                            else:
+                                cleaned = cleaned.replace('.', '').replace(',', '.')
+                        elif ',' in cleaned:
+                            cleaned = cleaned.replace(',', '.')
+                        try:
+                            adv = float(cleaned) if cleaned else 0.0
+                        except ValueError:
+                            adv = 0.0
+                        if adv > 0:
+                            break
+                tpe_line = {
+                    "name": "\n".join(tpe_desc_lines),
+                    "quantity": 1,
+                    "price_unit": adv,
+                }
+                # Use dedicated TPE account if configured for this region, else fall back to default
+                tpe_line_account = tpe_account_id or account_id
+                if tpe_line_account:
+                    tpe_line["account_id"] = tpe_line_account
+                if region == "global":
+                    tpe_product_id, tpe_product_name_odoo = client.get_product_id(name_ilike="Gastos de Terceros", company_id=company_id)
+                    if tpe_product_id:
+                        tpe_line["product_id"] = tpe_product_id
+                        tpe_line["name"] = tpe_product_name_odoo
+                    tpe_analytic_id = client.get_analytic_account_id(name_ilike="10. TPE GLOBAL - UY", company_id=company_id)
+                    if tpe_analytic_id:
+                        tpe_line["analytic_distribution"] = {str(tpe_analytic_id): 100}
+                lines.append(tpe_line)
+                # Also build an HTML narration block for the invoice "Terms" tab
+                rows_html = "".join(
+                    f"<tr><td><b>{l}</b></td><td>{v}</td></tr>" for l, v in tpe_rows
+                )
+                tpe_narration_html = (
+                    "<p><b>Gastos de terceros (third-party expenses)</b></p>"
+                    f"<table>{rows_html}</table>"
+                )
+
+        if not lines:
+            st.toast(f"⚠️ Odoo skip [{region.upper()}]: no billable amount found in request data", icon="⚠️")
+            return None
+
+        # --- Build references ---
+        # Pick the first non-empty internal reference. scl_ref is checked before our_ref
+        # because for SCL our_ref holds the siniestro (external), not the Barbuss ref.
+        our_ref_str = next(
+            (str(r).strip() for r in [
+                request_data.get("scl_ref"),
+                request_data.get("our_ref"),
+                request_data.get("nuestra_referencia"),
+                request_data.get("referencia_barbuss"),
+            ] if r and str(r).strip() and str(r).strip() != "N/A"),
+            ""
+        )
+        # your_ref → Y/ Reference (stored separately, not in ref)
+        your_ref_val = request_data.get("your_ref")
+        your_ref_str = str(your_ref_val).strip() if your_ref_val and your_ref_val != "N/A" else ""
+        ref = our_ref_str if our_ref_str else f"Equali-{region.upper()}-{local_record_id}"
+
+        # Custom Odoo fields (Studio + non-Studio variants exist; populate both to be safe)
+        extra_vals = {}
+        if our_ref_str:
+            extra_vals["Our_reference"] = our_ref_str
+            extra_vals["x_studio_our_reference"] = our_ref_str
+        if your_ref_str:
+            extra_vals["Y_reference"] = your_ref_str
+            extra_vals["x_studio_y_reference"] = your_ref_str
+        if tpe_narration_html:
+            extra_vals["narration"] = tpe_narration_html
+
+        invoice_date = request_data.get("request_date")
+        if invoice_date == "N/A" or not invoice_date:
+            invoice_date = None
+
+        if region == "global" and invoice_date:
+            try:
+                due_date = (datetime.strptime(str(invoice_date), "%Y-%m-%d") + timedelta(days=60)).strftime("%Y-%m-%d")
+                extra_vals["invoice_date_due"] = due_date
+            except ValueError:
+                pass
+
+        st.toast(f"🔄 Odoo [{region.upper()}]: connecting to {client.url} / db={client.db}", icon="🔄")
+        st.toast(f"🔄 Odoo [{region.upper()}]: creating invoice — partner={partner_id}, journal={journal_id}, company={company_id}, amount={amount}", icon="🔄")
+
+        odoo_move_type = "out_refund" if is_credit_note else "out_invoice"
+
+        # Set reversed_entry_id so Odoo links the credit note to the original invoice.
+        # For GLOBAL this also drives l10n_co_edi_operation_type = "20" (non-stored computed field).
+        if is_credit_note and region in ("global", "ba"):
+            cancels_invoice = str(request_data.get("cancels_invoice", "")).strip()
+            if cancels_invoice and cancels_invoice.upper() != "N/A":
+                ctx_search = {"allowed_company_ids": [company_id]} if company_id else {}
+                found_ids = client.execute_kw(
+                    "account.move", "search",
+                    [[["name", "=", cancels_invoice], ["company_id", "=", company_id]]],
+                    {"limit": 1, "context": ctx_search},
+                )
+                if found_ids:
+                    extra_vals["reversed_entry_id"] = found_ids[0]
+
+        move_id = client.create_invoice(
+            partner_id=partner_id,
+            invoice_date=invoice_date,
+            currency_id=currency_id,
+            journal_id=journal_id,
+            invoice_line_vals=lines,
+            ref=ref,
+            company_id=company_id,
+            extra_vals=extra_vals,
+            move_type=odoo_move_type,
+        )
+
+        st.toast(f"✅ Odoo [{region.upper()}]: draft invoice created — move_id={move_id}, ref={ref}", icon="✅")
+
+        if move_id and region in ("global", "ba", "and") and is_credit_note:
+            ctx = {"allowed_company_ids": [company_id]} if company_id else {}
+            client.execute_kw("account.move", "write", [[move_id], {"l10n_co_edi_type": "91"}],
+                              {"context": ctx} if ctx else None)
+        if move_id and region == "global" and not is_credit_note:
+            ctx = {"allowed_company_ids": [company_id]} if company_id else {}
+            client.execute_kw("account.move", "write", [[move_id], {"l10n_co_edi_type": "2"}],
+                              {"context": ctx} if ctx else None)
+        if move_id and region == "and" and not is_credit_note:
+            ctx = {"allowed_company_ids": [company_id]} if company_id else {}
+            client.execute_kw("account.move", "write", [[move_id], {"l10n_co_edi_type": "1"}],
+                              {"context": ctx} if ctx else None)
+
+        if attachments:
+            for filename, file_bytes in attachments:
+                try:
+                    client.attach_file(move_id, filename, file_bytes, company_id=company_id)
+                except Exception as att_err:
+                    st.toast(f"⚠️ Odoo [{region.upper()}]: attachment '{filename}' failed: {att_err}", icon="⚠️")
+
+        return move_id
+
+    except Exception as e:
+        st.toast(f"❌ Odoo [{region.upper()}]: {e}", icon="❌")
+        st.warning(f"Odoo invoice creation failed for {region.upper()}: {e}")
+        return None
+
+
+def _is_credit_note_service(val):
+    """Return True if the service value represents a credit note (any language variant)."""
+    s = str(val or "").upper()
+    # Normalize Spanish accents for comparison
+    for a, b in (("É","E"),("Á","A"),("Í","I"),("Ó","O"),("Ú","U"),("Ñ","N")):
+        s = s.replace(a, b)
+    return s in {"CREDIT NOTE", "NOTA DE CREDITO"}
+
+
+def sync_odoo_payment_status(table_name, id_column="id", invoice_number_col="odoo_invoice_number", days=180,
+                             credit_note_col=None, service_billed_col=None):
+    """Sync payment status from Odoo for non-terminal records within the date window.
+
+    Skips records already in terminal states (paid / reversed).
+    Always includes in_payment records regardless of age.
+    Reads matching move IDs in a single Odoo API call.
+    Returns (updated, checked): records that changed and total records read from Odoo.
+
+    If credit_note_col and service_billed_col are provided, records where
+    service_billed_col = 'CREDIT NOTE' write the Odoo invoice name to credit_note_col
+    instead of invoice_number_col.
+    """
+    _TERMINAL_STATES = ("paid", "reversed")
+
+    client = get_odoo_client()
+    if client is None:
+        return 0, 0
+
+    conn = get_connection()
+    if not conn:
+        return 0, 0
+
+    updated = 0
+    checked = 0
+    use_credit_note_routing = credit_note_col and service_billed_col
+    try:
+        from datetime import timedelta as _td
+        cutoff = datetime.now() - _td(days=days)
+        cur = conn.cursor()
+        extra_col = f", {service_billed_col}" if use_credit_note_routing else ""
+        cur.execute(f"""
+            SELECT {id_column}, odoo_move_id{extra_col}
+            FROM {table_name}
+            WHERE odoo_move_id IS NOT NULL
+              AND (odoo_payment_state IS NULL
+                   OR odoo_payment_state NOT IN %s)
+              AND (created_at >= %s OR odoo_payment_state = 'in_payment')
+        """, (_TERMINAL_STATES, cutoff))
+        rows = cur.fetchall()
+
+        if not rows:
+            cur.close()
+            return 0, 0
+
+        # Map move_id -> (row_id, service_billed)
+        move_id_to_row = {}
+        for row in rows:
+            row_id, move_id = row[0], row[1]
+            service_val = row[2] if use_credit_note_routing else None
+            move_id_to_row[move_id] = (row_id, service_val)
+        move_ids = list(move_id_to_row.keys())
+
+        # Single batch read from Odoo
+        try:
+            results = client.execute_kw(
+                "account.move", "read",
+                [move_ids],
+                {"fields": ["name", "payment_state", "state"]},
+            ) or []
+        except Exception as e:
+            st.error(f"Odoo batch read failed for {table_name}: {e}")
+            cur.close()
+            return 0, 0
+
+        for invoice_data in results:
+            move_id = invoice_data.get("id")
+            row_info = move_id_to_row.get(move_id)
+            if row_info is None:
+                continue
+
+            row_id, service_val = row_info
+            checked += 1
+            payment_state = invoice_data.get("payment_state", "not_paid")
+            odoo_state = invoice_data.get("state", "draft")
+            raw_name = invoice_data.get("name", "") or ""
+            invoice_number = raw_name if (odoo_state == "posted" and raw_name not in ("", "/")) else None
+
+            is_credit_note_record = use_credit_note_routing and _is_credit_note_service(service_val)
+            target_col = credit_note_col if is_credit_note_record else invoice_number_col
+
+            cur.execute(f"""
+                UPDATE {table_name}
+                SET odoo_payment_state = %s,
+                    {target_col} = COALESCE(%s, {target_col})
+                WHERE {id_column} = %s
+                  AND (odoo_payment_state IS DISTINCT FROM %s
+                       OR ({target_col} IS DISTINCT FROM %s AND %s IS NOT NULL))
+            """, (payment_state, invoice_number, row_id,
+                  payment_state, invoice_number, invoice_number))
+            if cur.rowcount > 0:
+                updated += 1
+
+        conn.commit()
+        cur.close()
+    except Exception as e:
+        st.error(f"Odoo sync error on {table_name}: {e}")
+    finally:
+        release_connection(conn)
+
+    return updated, checked
+
+
+def ensure_odoo_columns():
+    """Add odoo_move_id and odoo_payment_state columns to all invoice tables if they don't exist."""
+    tables = [
+        "invoice_requests",
+        "scl_invoice_requests",
+        "anr_invoice_requests",
+        "df_invoice_requests",
+        "ba_invoice_requests",
+        "liq_invoice_requests",
+        "suite_invoice_requests",
+    ]
+    conn = get_connection()
+    if conn:
+        try:
+            cur = conn.cursor()
+            for table in tables:
+                for col_def in ["odoo_move_id INTEGER", "odoo_payment_state VARCHAR(50)", "odoo_invoice_number VARCHAR(100)"]:
+                    cur.execute(f"""
+                        DO $$ BEGIN
+                            ALTER TABLE {table} ADD COLUMN {col_def};
+                        EXCEPTION
+                            WHEN duplicate_column THEN NULL;
+                            WHEN undefined_table  THEN NULL;
+                        END $$;
+                    """)
+            # Migrate invoice_requests.invoice_number to VARCHAR so it can hold Odoo invoice names
+            cur.execute("""
+                DO $$ BEGIN
+                    ALTER TABLE invoice_requests ALTER COLUMN invoice_number TYPE VARCHAR(100) USING invoice_number::VARCHAR;
+                EXCEPTION WHEN undefined_column THEN NULL;
+                END $$;
+            """)
+            # Migrate ba_invoice_requests.factura to VARCHAR so it can hold Odoo invoice names
+            cur.execute("""
+                DO $$ BEGIN
+                    ALTER TABLE ba_invoice_requests ALTER COLUMN factura TYPE VARCHAR(100) USING factura::VARCHAR;
+                EXCEPTION WHEN undefined_column THEN NULL;
+                END $$;
+            """)
+            # Migrate scl_invoice_requests.factura to VARCHAR so it can hold Odoo invoice names
+            cur.execute("""
+                DO $$ BEGIN
+                    ALTER TABLE scl_invoice_requests ALTER COLUMN factura TYPE VARCHAR(100) USING factura::VARCHAR;
+                EXCEPTION WHEN undefined_column THEN NULL;
+                END $$;
+            """)
+            # Migrate nota_de_credito to TEXT on all tables so it can hold Odoo credit note names
+            for _tbl in ["scl_invoice_requests", "anr_invoice_requests", "df_invoice_requests",
+                         "ba_invoice_requests", "liq_invoice_requests"]:
+                cur.execute(f"""
+                    DO $$ BEGIN
+                        ALTER TABLE {_tbl} ALTER COLUMN nota_de_credito TYPE TEXT USING nota_de_credito::TEXT;
+                    EXCEPTION WHEN undefined_column THEN NULL;
+                    END $$;
+                """)
+            conn.commit()
+            cur.close()
+        except Exception as e:
+            st.warning(f"Odoo column migration warning: {e}")
+        finally:
+            release_connection(conn)
+
+# =============================================================================
 # 2. AUTHENTICATION & IDENTITY
 # =============================================================================
 
@@ -692,7 +1554,7 @@ def search_scl_invoice_requests(search_query=None):
                        s.cliente, s.contacto_email, s.numero_siniestro, s.scl_ref,
                        s.monto_recuperado, s.moneda, s.gastos_terceros,
                        s.factura, s.nota_de_credito, s.comments,
-                       s.entro_el_recupero,
+                       s.entro_el_recupero, s.odoo_invoice_number,
                        COALESCE(a.attachment_count, 0) AS attachment_count
                 FROM scl_invoice_requests s
                 LEFT JOIN (
@@ -714,7 +1576,7 @@ def search_scl_invoice_requests(search_query=None):
                        s.cliente, s.contacto_email, s.numero_siniestro, s.scl_ref,
                        s.monto_recuperado, s.moneda, s.gastos_terceros,
                        s.factura, s.nota_de_credito, s.comments,
-                       s.entro_el_recupero,
+                       s.entro_el_recupero, s.odoo_invoice_number,
                        COALESCE(a.attachment_count, 0) AS attachment_count
                 FROM scl_invoice_requests s
                 LEFT JOIN (
@@ -814,6 +1676,7 @@ def search_anr_invoice_requests(search_query=None):
                   s.tipo_proceso, s.nombre_proveedor, s.monto_adelanto,
                   s.nombre_oponente, s.gasto_pagar_o_reintegrar, s.comentarios_adicionales,
                   s.factura, s.nota_de_credito, s.comments,
+                  s.odoo_invoice_number,
                   COALESCE(a.attachment_count, 0) AS attachment_count"""
         join = """FROM anr_invoice_requests s
                   LEFT JOIN (
@@ -921,6 +1784,7 @@ def search_df_invoice_requests(search_query=None):
                   s.monto_adelanto, s.nombre_oponente, s.gasto_pagar_o_reintegrar,
                   s.comentarios_tpe,
                   s.factura, s.nota_de_credito, s.comments,
+                  s.odoo_invoice_number,
                   COALESCE(a.attachment_count, 0) AS attachment_count"""
         join = """FROM df_invoice_requests s
                   LEFT JOIN (
@@ -996,6 +1860,13 @@ def ensure_ba_tables():
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             """)
+            for _col in ["credit_note_reason TEXT"]:
+                cur.execute(f"""
+                    DO $$ BEGIN
+                        ALTER TABLE ba_invoice_requests ADD COLUMN {_col};
+                    EXCEPTION WHEN duplicate_column THEN NULL;
+                    END $$;
+                """)
             conn.commit()
             cur.close()
         except Exception as e:
@@ -1012,6 +1883,7 @@ def search_ba_invoice_requests(search_query=None):
                   s.servicio_facturar, s.monto_recuperado_ars, s.monto_facturar,
                   s.monto_gastos, s.caso_factura_anular,
                   s.factura, s.nota_de_credito, s.comments,
+                  s.odoo_invoice_number,
                   COALESCE(a.attachment_count, 0) AS attachment_count"""
         join = """FROM ba_invoice_requests s
                   LEFT JOIN (
@@ -1105,6 +1977,7 @@ def search_liquidadores_invoice_requests(search_query=None):
                   s.contacto_cia_seguros, s.monto_honorarios_uf, s.valor_uf,
                   s.monto_clp,
                   s.factura, s.nota_de_credito, s.comments,
+                  s.odoo_invoice_number,
                   COALESCE(a.attachment_count, 0) AS attachment_count"""
         join = """FROM liq_invoice_requests s
                   LEFT JOIN (
@@ -1141,6 +2014,186 @@ def search_liquidadores_invoice_requests(search_query=None):
             ensure_liquidadores_tables()
             return pd.DataFrame()
         st.error(f"LIQUIDADORES Search Error: {e}")
+        return pd.DataFrame()
+    finally:
+        release_connection(conn)
+
+def ensure_suite_tables():
+    """Create Suite-specific tables if they don't exist."""
+    conn = get_connection()
+    if conn:
+        try:
+            cur = conn.cursor()
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS suite_invoice_requests (
+                    id SERIAL PRIMARY KEY,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    request_user VARCHAR(255),
+                    request_date DATE,
+                    our_ref TEXT,
+                    your_ref TEXT,
+                    client TEXT,
+                    send_invoice_to TEXT,
+                    recovery_group TEXT,
+                    service_type TEXT,
+                    currency VARCHAR(20),
+                    recovered_amount NUMERIC(15,2),
+                    received_amount NUMERIC(15,2),
+                    received_on DATE,
+                    credited_in TEXT,
+                    barbuss_fees NUMERIC(15,2),
+                    assured TEXT,
+                    payer TEXT,
+                    transfer_to TEXT,
+                    specify_conditions TEXT,
+                    comments TEXT,
+                    factura INTEGER,
+                    nota_de_credito TEXT,
+                    odoo_move_id INTEGER,
+                    odoo_payment_state VARCHAR(50)
+                )
+            """)
+            for _col_def in ["odoo_move_id INTEGER", "odoo_payment_state VARCHAR(50)", "odoo_invoice_number VARCHAR(100)"]:
+                cur.execute(f"""
+                    DO $$ BEGIN
+                        ALTER TABLE suite_invoice_requests ADD COLUMN {_col_def};
+                    EXCEPTION WHEN duplicate_column THEN NULL;
+                    END $$;
+                """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS suite_invoice_attachments (
+                    id SERIAL PRIMARY KEY,
+                    suite_invoice_request_id INTEGER REFERENCES suite_invoice_requests(id),
+                    attachment_number INTEGER,
+                    attachment_name VARCHAR(500),
+                    attachment_data BYTEA,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            conn.commit()
+            cur.close()
+        except Exception as e:
+            st.error(f"Suite Table Init Error: {e}")
+        finally:
+            release_connection(conn)
+
+def ensure_suite_lander_table():
+    """Create suite_lander staging table (populated by the Suite CRM API)."""
+    conn = get_connection()
+    if conn:
+        try:
+            cur = conn.cursor()
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS suite_lander (
+                    id SERIAL PRIMARY KEY,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    request_user VARCHAR(255),
+                    request_date DATE,
+                    our_ref TEXT,
+                    your_ref TEXT,
+                    client TEXT,
+                    send_invoice_to TEXT,
+                    recovery_group TEXT,
+                    service_type TEXT,
+                    currency VARCHAR(20),
+                    recovered_amount NUMERIC(15,2),
+                    received_amount NUMERIC(15,2),
+                    received_on DATE,
+                    credited_in TEXT,
+                    barbuss_fees NUMERIC(15,2),
+                    assured TEXT,
+                    payer TEXT,
+                    transfer_to TEXT,
+                    specify_conditions TEXT,
+                    comments TEXT,
+                    factura INTEGER,
+                    nota_de_credito TEXT,
+                    odoo_move_id INTEGER,
+                    odoo_payment_state VARCHAR(50)
+                )
+            """)
+            conn.commit()
+            cur.close()
+        except Exception as e:
+            st.error(f"Suite Lander Table Init Error: {e}")
+        finally:
+            release_connection(conn)
+
+def fetch_suite_lander_data(our_ref):
+    """Return the most recent suite_lander row matching the given our_ref, or None."""
+    conn = get_connection()
+    if not conn:
+        return None
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT request_user, request_date, our_ref, your_ref, client,
+                   send_invoice_to, recovery_group, service_type, currency,
+                   recovered_amount, received_amount, received_on, credited_in,
+                   barbuss_fees, assured, payer, transfer_to,
+                   specify_conditions, comments
+            FROM suite_lander
+            WHERE our_ref ILIKE %s
+            ORDER BY updated_at DESC, created_at DESC
+            LIMIT 1
+        """, (our_ref.strip(),))
+        cols = [d[0] for d in cur.description]
+        row = cur.fetchone()
+        cur.close()
+        return dict(zip(cols, row)) if row else None
+    except Exception as e:
+        if "does not exist" in str(e).lower():
+            ensure_suite_lander_table()
+        else:
+            st.error(f"Suite Lander Fetch Error: {e}")
+        return None
+    finally:
+        release_connection(conn)
+
+def search_suite_invoice_requests(search_query=None):
+    """Search Suite invoice requests."""
+    conn = get_connection()
+    try:
+        cols = """s.id, s.created_at, s.request_user, s.request_date,
+                  s.our_ref, s.your_ref, s.client, s.send_invoice_to,
+                  s.recovery_group, s.service_type, s.currency,
+                  s.recovered_amount, s.received_amount, s.received_on,
+                  s.credited_in, s.barbuss_fees, s.assured, s.payer,
+                  s.transfer_to, s.specify_conditions, s.comments,
+                  s.factura, s.nota_de_credito,
+                  s.odoo_invoice_number,
+                  COALESCE(a.attachment_count, 0) AS attachment_count"""
+        join = """FROM suite_invoice_requests s
+                  LEFT JOIN (
+                      SELECT suite_invoice_request_id, COUNT(*) AS attachment_count
+                      FROM suite_invoice_attachments
+                      GROUP BY suite_invoice_request_id
+                  ) a ON s.id = a.suite_invoice_request_id"""
+        if search_query:
+            query = f"""
+                SELECT {cols}
+                {join}
+                WHERE s.our_ref ILIKE %s
+                   OR s.your_ref ILIKE %s
+                   OR s.client ILIKE %s
+                   OR s.request_user ILIKE %s
+                   OR s.assured ILIKE %s
+                   OR s.payer ILIKE %s
+                   OR s.recovery_group ILIKE %s
+                ORDER BY s.created_at DESC
+            """
+            params = tuple(f"%{search_query}%" for _ in range(7))
+            df = pd.read_sql(query, conn, params=params)
+        else:
+            query = f"SELECT {cols} {join} ORDER BY s.created_at DESC"
+            df = pd.read_sql(query, conn)
+        return df
+    except Exception as e:
+        if "does not exist" in str(e).lower():
+            ensure_suite_tables()
+            return pd.DataFrame()
+        st.error(f"Suite Search Error: {e}")
         return pd.DataFrame()
     finally:
         release_connection(conn)
@@ -1339,6 +2392,9 @@ def calculate_payment_status(row, debited_amount):
 # 6. ROLE CHECK & TAB LAYOUT
 # =============================================================================
 
+# Run Odoo column migration on startup (idempotent)
+ensure_odoo_columns()
+
 user_role = "ADMIN" if DEV_MODE else get_user_role(current_user)
 
 if user_role == "ADMIN":
@@ -1346,7 +2402,8 @@ if user_role == "ADMIN":
         "Incoming Transfers",
         "Invoice Requests",
         "Admin",
-        "Payments Tracker"
+        "Payments Tracker",
+        # "Fake API"  # disabled for prod — re-enable: add back here + tab_fake_api below + restore if False below
     ])
 else:
     tab1, tab2 = st.tabs([
@@ -1691,7 +2748,7 @@ with tab2:
 
     _fc1, _fc2 = st.columns([2, 1])
     with _fc1:
-        form_type = st.selectbox("Please select your form according to your team", ["Global - UK - South Africa", "SCL", "AND", "DF", "BA", "LIQUIDADORES"], key="invoice_form_type")
+        form_type = st.selectbox("Please select your form according to your team", ["Global - UK - South Africa", "SCL", "AND", "DF", "BA", "LIQUIDADORES"], key="invoice_form_type")  # "Suite" disabled for prod — re-enable: add back to list + restore elif False blocks below
     with _fc2:
         st.markdown("<br>", unsafe_allow_html=True)
         if st.button("Clear Session Cache", key="clear_cache_tab2"):
@@ -1811,8 +2868,10 @@ with tab2:
                               m_tpe_check, safe_cast(tpe_amt), tpe_inv_no, current_user))
                         new_id = cur.fetchone()[0]
 
+                        odoo_attachments = []
                         for uploaded_file in (m_attachments or []):
                             file_bytes = uploaded_file.read()
+                            odoo_attachments.append((uploaded_file.name, file_bytes))
                             cur.execute("SELECT COALESCE(MAX(attachment_number), 0) + 1 FROM invoice_attachments")
                             next_att_num = cur.fetchone()[0]
                             cur.execute("""
@@ -1850,7 +2909,14 @@ with tab2:
                         }
                         
                         send_invoice_request_confirmation(current_user, request_data)
-                        
+
+                        # Push draft invoice to Odoo
+                        odoo_move_id = push_invoice_to_odoo("global", request_data, new_id, attachments=odoo_attachments)
+                        if odoo_move_id:
+                            cur.execute("UPDATE invoice_requests SET odoo_move_id = %s WHERE id = %s", (odoo_move_id, new_id))
+                            conn.commit()
+
+                        st.session_state.pop('df_view_invoice', None)
                         st.rerun()
                     except Exception as e:
                         st.error(f"Error: {e}")
@@ -1882,7 +2948,7 @@ with tab2:
             with s2:
                 scl_tipo_doc = st.selectbox(
                     "TIPO DE DOCUMENTO A SOLICITAR",
-                    ["FACTURA", "NOTA DE CREDITO", "FACTURA DE CLIENTE EXTRANJERO"],
+                    ["FACTURA", "NOTA DE CREDITO", "FACTURA DE VENTA"],
                     key="scl_tipo_doc"
                 )
                 scl_contacto = st.text_input("NOMBRE CONTACTO + EMAIL", key="scl_contacto")
@@ -1922,8 +2988,10 @@ with tab2:
                         ))
                         new_id = cur.fetchone()[0]
 
+                        odoo_attachments = []
                         for uploaded_file in (scl_attachments or []):
                             file_bytes = uploaded_file.read()
+                            odoo_attachments.append((uploaded_file.name, file_bytes))
                             cur.execute("SELECT COALESCE(MAX(attachment_number), 0) + 1 FROM scl_invoice_attachments")
                             next_att_num = cur.fetchone()[0]
                             cur.execute("""
@@ -1950,6 +3018,12 @@ with tab2:
                         
                         send_invoice_request_confirmation(current_user, request_data)
                         send_scl_invoice_notification(request_data)
+
+                        # Push draft invoice to Odoo
+                        odoo_move_id = push_invoice_to_odoo("scl", request_data, new_id, attachments=odoo_attachments)
+                        if odoo_move_id:
+                            cur.execute("UPDATE scl_invoice_requests SET odoo_move_id = %s WHERE id = %s", (odoo_move_id, new_id))
+                            conn.commit()
 
                         if 'df_scl_view' in st.session_state:
                             del st.session_state['df_scl_view']
@@ -2173,8 +3247,10 @@ with tab2:
                                 anr_nombre_oponente, anr_gasto_pagar, anr_comentarios
                             ))
                             new_id = cur.fetchone()[0]
+                            odoo_attachments = []
                             for uploaded_file in (anr_attachments or []):
                                 file_bytes = uploaded_file.read()
+                                odoo_attachments.append((uploaded_file.name, file_bytes))
                                 cur.execute("SELECT COALESCE(MAX(attachment_number), 0) + 1 FROM anr_invoice_attachments")
                                 next_att_num = cur.fetchone()[0]
                                 cur.execute("""
@@ -2192,9 +3268,21 @@ with tab2:
                                 'send_to': 'N/A',
                                 'recovery_group': 'AND',
                                 'service_type': anr_tipo,
+                                'honorarios_recupero': anr_hon_recupero,
+                                'honorarios_claims_coordination': anr_hon_claims,
+                                'servicios_liability': anr_servicios,
                                 'comments': anr_observaciones
                             }
-                            send_invoice_request_confirmation(current_user, request_data)
+                            try:
+                                send_invoice_request_confirmation(current_user, request_data)
+                            except Exception as email_err:
+                                st.toast(f"⚠️ Email notification failed: {email_err}", icon="⚠️")
+
+                            # Push draft invoice to Odoo
+                            odoo_move_id = push_invoice_to_odoo("and", request_data, new_id, attachments=odoo_attachments)
+                            if odoo_move_id:
+                                cur.execute("UPDATE anr_invoice_requests SET odoo_move_id = %s WHERE id = %s", (odoo_move_id, new_id))
+                                conn.commit()
 
                             if 'df_anr_view' in st.session_state:
                                 del st.session_state['df_anr_view']
@@ -2250,8 +3338,10 @@ with tab2:
                                 anr_nombre_oponente, anr_gasto_pagar, anr_comentarios
                             ))
                             new_id = cur.fetchone()[0]
+                            odoo_attachments = []
                             for uploaded_file in (anr_attachments or []):
                                 file_bytes = uploaded_file.read()
+                                odoo_attachments.append((uploaded_file.name, file_bytes))
                                 cur.execute("SELECT COALESCE(MAX(attachment_number), 0) + 1 FROM anr_invoice_attachments")
                                 next_att_num = cur.fetchone()[0]
                                 cur.execute("""
@@ -2268,9 +3358,19 @@ with tab2:
                                 'send_to': 'N/A',
                                 'recovery_group': 'AND',
                                 'service_type': anr_tipo,
+                                'monto_adelanto': anr_monto_adelanto,
                                 'comments': anr_comentarios
                             }
-                            send_invoice_request_confirmation(current_user, request_data)
+                            try:
+                                send_invoice_request_confirmation(current_user, request_data)
+                            except Exception as email_err:
+                                st.toast(f"⚠️ Email notification failed: {email_err}", icon="⚠️")
+
+                            # Push draft invoice to Odoo
+                            odoo_move_id = push_invoice_to_odoo("and", request_data, new_id, attachments=odoo_attachments)
+                            if odoo_move_id:
+                                cur.execute("UPDATE anr_invoice_requests SET odoo_move_id = %s WHERE id = %s", (odoo_move_id, new_id))
+                                conn.commit()
 
                             if 'df_anr_view' in st.session_state:
                                 del st.session_state['df_anr_view']
@@ -2392,8 +3492,10 @@ with tab2:
                                 df_gasto_pagar, df_comentarios_tpe
                             ))
                             new_id = cur.fetchone()[0]
+                            odoo_attachments = []
                             for uploaded_file in (df_attachments or []):
                                 file_bytes = uploaded_file.read()
+                                odoo_attachments.append((uploaded_file.name, file_bytes))
                                 cur.execute("SELECT COALESCE(MAX(attachment_number), 0) + 1 FROM df_invoice_attachments")
                                 next_att_num = cur.fetchone()[0]
                                 cur.execute("""
@@ -2411,9 +3513,27 @@ with tab2:
                                 'recovery_group': 'DF',
                                 'service_type': df_tipo,
                                 'recovered_amount': df_recupero,
-                                'comments': ''
+                                'comments': '',
+                                # TPE (third-party expenses) details when included with honorarios
+                                'incluye_gastos_terceros': df_incluye_gastos,
+                                'cliente_tpe': df_cliente_tpe,
+                                'tipo_proceso_tpe': df_tipo_proceso,
+                                'nuestra_referencia_tpe': df_nuestra_ref_tpe,
+                                'siniestro_tpe': df_siniestro_tpe,
+                                'poliza_tpe': df_poliza_tpe,
+                                'nombre_proveedor_tpe': df_nombre_proveedor,
+                                'monto_adelanto': df_monto_adelanto,
+                                'nombre_oponente_tpe': df_nombre_oponente,
+                                'gasto_pagar_o_reintegrar': df_gasto_pagar,
+                                'comentarios_tpe': df_comentarios_tpe,
                             }
                             send_invoice_request_confirmation(current_user, request_data)
+
+                            # Push draft invoice to Odoo
+                            odoo_move_id = push_invoice_to_odoo("df", request_data, new_id, attachments=odoo_attachments)
+                            if odoo_move_id:
+                                cur.execute("UPDATE df_invoice_requests SET odoo_move_id = %s WHERE id = %s", (odoo_move_id, new_id))
+                                conn.commit()
 
                             if 'df_df_view' in st.session_state:
                                 del st.session_state['df_df_view']
@@ -2470,8 +3590,10 @@ with tab2:
                                 df_gasto_pagar, df_comentarios_tpe
                             ))
                             new_id = cur.fetchone()[0]
+                            odoo_attachments = []
                             for uploaded_file in (df_attachments or []):
                                 file_bytes = uploaded_file.read()
+                                odoo_attachments.append((uploaded_file.name, file_bytes))
                                 cur.execute("SELECT COALESCE(MAX(attachment_number), 0) + 1 FROM df_invoice_attachments")
                                 next_att_num = cur.fetchone()[0]
                                 cur.execute("""
@@ -2488,9 +3610,27 @@ with tab2:
                                 'send_to': 'N/A',
                                 'recovery_group': 'DF',
                                 'service_type': df_tipo,
-                                'comments': df_comentarios_tpe
+                                'comments': df_comentarios_tpe,
+                                # Standalone TPE — full detail for Odoo invoice line / narration
+                                'incluye_gastos_terceros': 'SI',
+                                'cliente_tpe': df_cliente_tpe,
+                                'tipo_proceso_tpe': df_tipo_proceso,
+                                'nuestra_referencia_tpe': df_nuestra_ref_tpe,
+                                'siniestro_tpe': df_siniestro_tpe,
+                                'poliza_tpe': df_poliza_tpe,
+                                'nombre_proveedor_tpe': df_nombre_proveedor,
+                                'monto_adelanto': df_monto_adelanto,
+                                'nombre_oponente_tpe': df_nombre_oponente,
+                                'gasto_pagar_o_reintegrar': df_gasto_pagar,
+                                'comentarios_tpe': df_comentarios_tpe,
                             }
                             send_invoice_request_confirmation(current_user, request_data)
+
+                            # Push draft invoice to Odoo
+                            odoo_move_id = push_invoice_to_odoo("df", request_data, new_id, attachments=odoo_attachments)
+                            if odoo_move_id:
+                                cur.execute("UPDATE df_invoice_requests SET odoo_move_id = %s WHERE id = %s", (odoo_move_id, new_id))
+                                conn.commit()
 
                             if 'df_df_view' in st.session_state:
                                 del st.session_state['df_df_view']
@@ -2527,6 +3667,8 @@ with tab2:
             ba_monto_fact = ""
             ba_monto_gastos = ""
             ba_caso_anular = ""
+            ba_cn_reason = ""
+            ba_caso_anular_comments = ""
 
             if ba_tipo_pedido == "Factura":
                 b1, b2 = st.columns(2)
@@ -2540,7 +3682,17 @@ with tab2:
                     ba_monto_fact = st.text_input("MONTO A FACTURAR", key="ba_monto_fact")
                     ba_monto_gastos = st.text_input("DE SER NECESARIO AGREGAR MONTO DE GASTOS PARA EMITIR EN LA MISMA FACTURA", key="ba_monto_gastos")
             else:
-                ba_caso_anular = st.text_area("ACLARAR QUE NÚMERO DE CASO Y FACTURA DESEA ANULAR", key="ba_caso_anular")
+                st.markdown("### NOTA DE CRÉDITO Details")
+                cn_b1, cn_b2 = st.columns(2)
+                with cn_b1:
+                    ba_cliente_cuit = st.text_input("CLIENTE A FACTURAR Y CUIT", key="ba_cn_cliente_cuit")
+                    ba_ref_barbuss = st.text_input("REFERENCIA BARBUSS", key="ba_cn_ref_barbuss")
+                    ba_ref_cliente = st.text_input("REFERENCIA DEL CLIENTE", key="ba_cn_ref_cliente")
+                    ba_servicio = st.selectbox("SERVICIO FACTURADO ORIGINALMENTE", BA_SERVICIOS, key="ba_cn_servicio")
+                with cn_b2:
+                    ba_caso_anular = st.text_input("FACTURA QUE ANULA", key="ba_cn_cancels")
+                    ba_cn_reason = st.selectbox("RAZÓN:", ["INCORRECT ORDER", "CLIENT REQUEST", "BARBUSS REFERENCE", "OTHER"], key="ba_cn_reason")
+                ba_caso_anular_comments = st.text_area("COMENTARIOS", key="ba_cn_comments")
 
             st.divider()
             ba_attachments = st.file_uploader(
@@ -2555,22 +3707,38 @@ with tab2:
                 if conn:
                     cur = conn.cursor()
                     try:
-                        cur.execute("""
-                            INSERT INTO ba_invoice_requests (
-                                request_user, tipo_pedido, cliente_cuit, referencia_barbuss,
-                                referencia_cliente, servicio_facturar, monto_recuperado_ars,
-                                monto_facturar, monto_gastos, caso_factura_anular
-                            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                            RETURNING id
-                        """, (
-                            current_user, ba_tipo_pedido, ba_cliente_cuit, ba_ref_barbuss,
-                            ba_ref_cliente, ba_servicio, ba_monto_rec,
-                            ba_monto_fact, ba_monto_gastos, ba_caso_anular
-                        ))
+                        if ba_tipo_pedido == "Factura":
+                            cur.execute("""
+                                INSERT INTO ba_invoice_requests (
+                                    request_user, tipo_pedido, cliente_cuit, referencia_barbuss,
+                                    referencia_cliente, servicio_facturar, monto_recuperado_ars,
+                                    monto_facturar, monto_gastos, caso_factura_anular
+                                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                RETURNING id
+                            """, (
+                                current_user, ba_tipo_pedido, ba_cliente_cuit, ba_ref_barbuss,
+                                ba_ref_cliente, ba_servicio, ba_monto_rec,
+                                ba_monto_fact, ba_monto_gastos, None
+                            ))
+                        else:
+                            cur.execute("""
+                                INSERT INTO ba_invoice_requests (
+                                    request_user, tipo_pedido, cliente_cuit, referencia_barbuss,
+                                    referencia_cliente, servicio_facturar, caso_factura_anular,
+                                    credit_note_reason, comments
+                                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                RETURNING id
+                            """, (
+                                current_user, ba_tipo_pedido, ba_cliente_cuit, ba_ref_barbuss,
+                                ba_ref_cliente, ba_servicio, ba_caso_anular,
+                                ba_cn_reason, ba_caso_anular_comments
+                            ))
                         new_id = cur.fetchone()[0]
 
+                        odoo_attachments = []
                         for uploaded_file in (ba_attachments or []):
                             file_bytes = uploaded_file.read()
+                            odoo_attachments.append((uploaded_file.name, file_bytes))
                             cur.execute("SELECT COALESCE(MAX(attachment_number), 0) + 1 FROM ba_invoice_attachments")
                             next_att_num = cur.fetchone()[0]
                             cur.execute("""
@@ -2580,24 +3748,52 @@ with tab2:
 
                         conn.commit()
                         st.success(f"Record saved!{f' ({len(ba_attachments)} file(s) attached)' if ba_attachments else ''}")
-                        request_data = {
-                            'request_date': 'N/A',
-                            'our_ref': ba_ref_barbuss,
-                            'your_ref': ba_ref_cliente,
-                            'invoice_to': ba_cliente_cuit,
-                            'send_to': 'N/A',
-                            'recovery_group': 'BA',
-                            'service_type': ba_tipo_pedido,
-                            'recovered_amount': ba_monto_rec,
-                            'comments': ba_caso_anular if ba_tipo_pedido != "Factura" else ''
-                        }
+                        if ba_tipo_pedido == "Factura":
+                            request_data = {
+                                'request_date': 'N/A',
+                                'our_ref': ba_ref_barbuss,
+                                'your_ref': ba_ref_cliente,
+                                'invoice_to': ba_cliente_cuit,
+                                'send_to': 'N/A',
+                                'recovery_group': 'BA',
+                                'service_type': ba_tipo_pedido,
+                                'recovered_amount': ba_monto_rec,
+                                'monto_facturar': ba_monto_fact,
+                                'currency': 'ARS',
+                                'comments': '',
+                                'servicio_facturar': ba_servicio,
+                            }
+                        else:
+                            request_data = {
+                                'request_date': 'N/A',
+                                'our_ref': ba_ref_barbuss,
+                                'your_ref': ba_ref_cliente,
+                                'invoice_to': ba_cliente_cuit,
+                                'send_to': 'N/A',
+                                'recovery_group': 'BA',
+                                'service_type': ba_tipo_pedido,
+                                'currency': 'ARS',
+                                'cancels_invoice': ba_caso_anular,
+                                'credit_note_reason': ba_cn_reason,
+                                'comments': ba_caso_anular_comments,
+                                'servicio_facturar': ba_servicio,
+                            }
                         send_invoice_request_confirmation(current_user, request_data)
+
+                        # Push draft invoice to Odoo
+                        odoo_move_id = push_invoice_to_odoo("ba", request_data, new_id, attachments=odoo_attachments)
+                        if odoo_move_id:
+                            cur.execute("UPDATE ba_invoice_requests SET odoo_move_id = %s WHERE id = %s", (odoo_move_id, new_id))
+                            conn.commit()
 
                         if 'df_ba_view' in st.session_state:
                             del st.session_state['df_ba_view']
                         st.rerun()
                     except Exception as e:
                         st.error(f"Error: {e}")
+                    finally:
+                        conn.close()
+
     elif form_type == "LIQUIDADORES":
       with st.expander("Manual Entry Form - LIQUIDADORES", expanded=False):
         LIQ_SOLICITANTES = [
@@ -2669,8 +3865,10 @@ with tab2:
                         ))
                         new_id = cur.fetchone()[0]
 
+                        odoo_attachments = []
                         for uploaded_file in (liq_attachments or []):
                             file_bytes = uploaded_file.read()
+                            odoo_attachments.append((uploaded_file.name, file_bytes))
                             cur.execute("SELECT COALESCE(MAX(attachment_number), 0) + 1 FROM liq_invoice_attachments")
                             next_att_num = cur.fetchone()[0]
                             cur.execute("""
@@ -2695,8 +3893,186 @@ with tab2:
                         }
                         send_invoice_request_confirmation(current_user, request_data)
 
+                        # Push draft invoice to Odoo
+                        odoo_move_id = push_invoice_to_odoo("liq", request_data, new_id, attachments=odoo_attachments)
+                        if odoo_move_id:
+                            cur.execute("UPDATE liq_invoice_requests SET odoo_move_id = %s WHERE id = %s", (odoo_move_id, new_id))
+                            conn.commit()
+
                         if 'df_liq_view' in st.session_state:
                             del st.session_state['df_liq_view']
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Error: {e}")
+                    finally:
+                        conn.close()
+
+    elif False:  # Suite form disabled for prod — restore: change to `elif form_type == "Suite":` and add "Suite" back to selectbox
+      with st.expander("Manual Entry Form - Suite", expanded=False):
+
+        # OUR REFERENCE + Import button live OUTSIDE the form so the button can
+        # trigger a data fetch without submitting the whole form.
+        _ref_col, _btn_col = st.columns([4, 1])
+        with _ref_col:
+            suite_our_ref = st.text_input(
+                "OUR REFERENCE",
+                key="suite_our_ref",
+                placeholder="Type a reference, then click Import to pre-fill"
+            )
+        with _btn_col:
+            st.markdown("<br>", unsafe_allow_html=True)
+            _import_clicked = st.button("⬇️ Import", key="suite_import_btn", help="Look up this reference in Suite CRM data")
+
+        if _import_clicked:
+            if suite_our_ref and suite_our_ref.strip():
+                ensure_suite_lander_table()
+                _imp_row = fetch_suite_lander_data(suite_our_ref.strip())
+                if _imp_row:
+                    _CURR_OPTS = ["USD", "EUR", "GBP", "ARS", "CLP", "COP", "BRL", "MXN", "ZAR", "OTHER"]
+                    _imp_currency = (_imp_row.get('currency') or 'USD').strip()
+                    st.session_state['suite_your_ref']     = _imp_row.get('your_ref') or ''
+                    st.session_state['suite_client']       = _imp_row.get('client') or ''
+                    st.session_state['suite_send_to']      = _imp_row.get('send_invoice_to') or ''
+                    st.session_state['suite_rec_group']    = _imp_row.get('recovery_group') or ''
+                    st.session_state['suite_service_type'] = _imp_row.get('service_type') or ''
+                    st.session_state['suite_currency']     = _imp_currency if _imp_currency in _CURR_OPTS else 'OTHER'
+                    st.session_state['suite_recovered_amt']= float(_imp_row.get('recovered_amount') or 0.0)
+                    st.session_state['suite_received_amt'] = float(_imp_row.get('received_amount') or 0.0)
+                    st.session_state['suite_credited_in']  = _imp_row.get('credited_in') or ''
+                    st.session_state['suite_barbuss_fees'] = float(_imp_row.get('barbuss_fees') or 0.0)
+                    st.session_state['suite_assured']      = _imp_row.get('assured') or ''
+                    st.session_state['suite_payer']        = _imp_row.get('payer') or ''
+                    st.session_state['suite_transfer_to']  = _imp_row.get('transfer_to') or ''
+                    st.session_state['suite_conditions']   = _imp_row.get('specify_conditions') or ''
+                    st.session_state['suite_comments']     = _imp_row.get('comments') or ''
+                    for _sk, _dk in [('suite_date', 'request_date'), ('suite_received_on', 'received_on')]:
+                        import datetime as _dt
+                        _d = _imp_row.get(_dk)
+                        if _d is not None:
+                            if isinstance(_d, str):
+                                try:
+                                    _d = _dt.date.fromisoformat(_d)
+                                except ValueError:
+                                    _d = None
+                            st.session_state[_sk] = _d
+                    st.session_state['_suite_imported_ref'] = suite_our_ref.strip()
+                    st.toast(f"Data imported for '{suite_our_ref.strip()}'", icon="✅")
+                else:
+                    st.toast(f"No record found in Suite CRM for '{suite_our_ref.strip()}'", icon="⚠️")
+            else:
+                st.toast("Enter an Our Reference first.", icon="ℹ️")
+
+        if st.session_state.get('_suite_imported_ref'):
+            st.info(f"Form pre-filled from Suite CRM · ref: **{st.session_state['_suite_imported_ref']}**")
+
+        with st.form("invoice_form_suite", clear_on_submit=True):
+            st.info(f"Submitting as: **{current_user}**")
+            st.markdown("##### Suite Invoice Request")
+            s1, s2 = st.columns(2)
+            with s1:
+                suite_date = st.date_input("REQUEST DATE", value=None, key="suite_date")
+                suite_your_ref = st.text_input("YOUR REFERENCE", key="suite_your_ref")
+                suite_client = st.text_input("CLIENT", key="suite_client")
+                suite_send_to = st.text_input("SEND INVOICE TO", key="suite_send_to")
+                suite_rec_group = st.text_input("RECOVERY GROUP", key="suite_rec_group")
+                suite_service_type = st.text_input("SERVICE TYPE", key="suite_service_type")
+                suite_currency = st.selectbox("CURRENCY", ["USD", "EUR", "GBP", "ARS", "CLP", "COP", "BRL", "MXN", "ZAR", "OTHER"], key="suite_currency")
+                suite_recovered_amt = st.number_input("RECOVERED AMOUNT", format="%.2f", key="suite_recovered_amt")
+                suite_received_amt = st.number_input("RECEIVED AMOUNT", format="%.2f", key="suite_received_amt")
+            with s2:
+                suite_received_on = st.date_input("RECEIVED ON", value=None, key="suite_received_on")
+                suite_credited_in = st.text_input("CREDITED IN", key="suite_credited_in")
+                suite_barbuss_fees = st.number_input("BARBUSS FEES", format="%.2f", key="suite_barbuss_fees")
+                suite_assured = st.text_input("ASSURED", key="suite_assured")
+                suite_payer = st.text_input("PAYER", key="suite_payer")
+                suite_transfer_to = st.text_input("TRANSFER TO", key="suite_transfer_to")
+                suite_conditions = st.text_area("SPECIFY CONDITIONS", key="suite_conditions", height=100)
+                suite_comments = st.text_area("COMMENTS", key="suite_comments", height=100)
+
+            st.divider()
+            suite_attachments = st.file_uploader(
+                "Attach files (optional)",
+                type=["pdf", "png", "jpg", "jpeg", "doc", "docx", "xls", "xlsx"],
+                key="suite_attachment", accept_multiple_files=True
+            )
+
+            if st.form_submit_button("Submit Request", type="primary"):
+                ensure_suite_tables()
+                # our_ref comes from the widget defined outside this form
+                _suite_our_ref_val = st.session_state.get('suite_our_ref', '')
+                conn = get_connection()
+                if conn:
+                    cur = conn.cursor()
+                    try:
+                        cur.execute("""
+                            INSERT INTO suite_invoice_requests (
+                                request_user, request_date, our_ref, your_ref, client,
+                                send_invoice_to, recovery_group, service_type, currency,
+                                recovered_amount, received_amount, received_on, credited_in,
+                                barbuss_fees, assured, payer, transfer_to,
+                                specify_conditions, comments
+                            ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                            RETURNING id
+                        """, (
+                            current_user, suite_date, _suite_our_ref_val, suite_your_ref, suite_client,
+                            suite_send_to, suite_rec_group, suite_service_type, suite_currency,
+                            safe_cast(suite_recovered_amt), safe_cast(suite_received_amt),
+                            suite_received_on, suite_credited_in,
+                            safe_cast(suite_barbuss_fees), suite_assured, suite_payer, suite_transfer_to,
+                            suite_conditions if suite_conditions else None,
+                            suite_comments if suite_comments else None
+                        ))
+                        new_id = cur.fetchone()[0]
+                        for uploaded_file in (suite_attachments or []):
+                            file_bytes = uploaded_file.read()
+                            cur.execute("SELECT COALESCE(MAX(attachment_number), 0) + 1 FROM suite_invoice_attachments")
+                            next_att_num = cur.fetchone()[0]
+                            cur.execute("""
+                                INSERT INTO suite_invoice_attachments (suite_invoice_request_id, attachment_number, attachment_name, attachment_data)
+                                VALUES (%s, %s, %s, %s)
+                            """, (new_id, next_att_num, uploaded_file.name, psycopg2.Binary(file_bytes)))
+                        conn.commit()
+                        st.success(f"Record saved!{f' ({len(suite_attachments)} file(s) attached)' if suite_attachments else ''}")
+                        request_data = {
+                            'request_date': str(suite_date) if suite_date else 'N/A',
+                            'our_ref': _suite_our_ref_val,
+                            'your_ref': suite_your_ref,
+                            'invoice_to': suite_client,
+                            'send_to': suite_send_to,
+                            'recovery_group': suite_rec_group,
+                            'service_type': suite_service_type,
+                            'currency': suite_currency,
+                            'recovered_amount': f"{suite_recovered_amt:,.2f}" if suite_recovered_amt else 'N/A',
+                            'received_amount': f"{suite_received_amt:,.2f}" if suite_received_amt else 'N/A',
+                            'received_on': str(suite_received_on) if suite_received_on else 'N/A',
+                            'credited_in': suite_credited_in,
+                            'barbuss_fees': f"{suite_barbuss_fees:,.2f}" if suite_barbuss_fees else 'N/A',
+                            'assured': suite_assured,
+                            'payer': suite_payer,
+                            'transfer_to': suite_transfer_to,
+                            'comments': suite_comments or ''
+                        }
+                        try:
+                            send_invoice_request_confirmation(current_user, request_data)
+                        except Exception as email_err:
+                            st.toast(f"Email notification failed: {email_err}", icon="⚠️")
+
+                        # Push draft invoice to Odoo — entity resolved from recovery_group
+                        _suite_odoo_key = SUITE_RECOVERY_GROUP_MAP.get(suite_rec_group.strip().lower())
+                        if _suite_odoo_key:
+                            try:
+                                odoo_move_id = push_invoice_to_odoo(_suite_odoo_key, request_data, new_id)
+                                if odoo_move_id:
+                                    cur.execute("UPDATE suite_invoice_requests SET odoo_move_id = %s WHERE id = %s", (odoo_move_id, new_id))
+                                    conn.commit()
+                            except Exception as _odoo_err:
+                                st.toast(f"Odoo push failed: {_odoo_err}", icon="⚠️")
+                        else:
+                            st.toast(f"Odoo skip: recovery group '{suite_rec_group}' has no entity mapping.", icon="ℹ️")
+
+                        st.session_state.pop('_suite_imported_ref', None)
+                        if 'df_suite_view' in st.session_state:
+                            del st.session_state['df_suite_view']
                         st.rerun()
                     except Exception as e:
                         st.error(f"Error: {e}")
@@ -2891,6 +4267,9 @@ with tab2:
     if form_type == "SCL":
         ensure_scl_tables()
         st.markdown("### SCL Invoice History")
+        _scl_sync_msg = st.session_state.pop('_scl_sync_msg', None)
+        if _scl_sync_msg:
+            getattr(st, _scl_sync_msg[0])(_scl_sync_msg[1])
         scl_search_q = st.text_input("Search SCL Requests", placeholder="Search by client, siniestro, SCL ref...", key="scl_search_q")
         scl_current_search = scl_search_q.strip() if scl_search_q else ""
 
@@ -2899,12 +4278,16 @@ with tab2:
             st.session_state.get('scl_last_search') != scl_current_search):
             df_scl_fresh = search_scl_invoice_requests(scl_current_search if scl_current_search else None)
             if df_scl_fresh is not None and not df_scl_fresh.empty:
+                if 'factura' in df_scl_fresh.columns:
+                    df_scl_fresh['factura'] = df_scl_fresh['factura'].apply(
+                        lambda x: str(int(x)) if pd.notna(x) and str(x).strip() not in ('', 'nan') and str(x).replace('.', '', 1).isdigit() else (str(x).strip() if pd.notna(x) else '')
+                    )
                 def scl_calculate_status(row):
                     cn_num = row.get('nota_de_credito')
                     if pd.notna(cn_num) and str(cn_num).strip() != '' and str(cn_num).strip() != '0':
                         return '🔴 CN Done'
                     inv_num = row.get('factura')
-                    if pd.isna(inv_num) or (pd.notna(inv_num) and float(inv_num) == 0):
+                    if pd.isna(inv_num) or str(inv_num).strip() in ('', '0'):
                         return '⚪ Pending'
                     else:
                         return '🟢 Invoiced'
@@ -2922,6 +4305,11 @@ with tab2:
 
         # --- Display ---
         df_scl_view = st.session_state.get('df_scl_view')
+        if df_scl_view is not None and 'factura' in df_scl_view.columns and df_scl_view['factura'].dtype != object:
+            df_scl_view['factura'] = df_scl_view['factura'].apply(
+                lambda x: str(int(x)) if pd.notna(x) and str(x).strip() not in ('', 'nan') and str(x).replace('.', '', 1).isdigit() else (str(x).strip() if pd.notna(x) else '')
+            )
+            st.session_state['df_scl_view'] = df_scl_view
         SCL_NON_DB_COLUMNS = {'has_attachment', 'Select', 'Status'}
 
         @st.fragment
@@ -2947,8 +4335,9 @@ with tab2:
                     "monto_recuperado": st.column_config.NumberColumn("Monto Recuperado", format="%.2f"),
                     "moneda": "Moneda",
                     "gastos_terceros": st.column_config.NumberColumn("Gastos Terceros", format="%.2f"),
-                    "factura": st.column_config.NumberColumn("Factura", format="%d"),
+                    "factura": st.column_config.TextColumn("Factura"),
                     "nota_de_credito": st.column_config.TextColumn("Nota de Credito"),
+                    "odoo_invoice_number": None,
                     "comments": "Comments",
                     "entro_el_recupero": st.column_config.SelectboxColumn("¿El recupero ingresó a nuestra cuenta?:", options=["SI", "NO"]),
                     "has_attachment": st.column_config.TextColumn("📎", disabled=True, width="small"),
@@ -2977,7 +4366,9 @@ with tab2:
                         if 'factura' in changes:
                             old_inv = original_row.get('factura')
                             new_inv = changes['factura']
-                            if (pd.isna(old_inv) or old_inv == 0) and new_inv and new_inv != 0:
+                            old_empty = pd.isna(old_inv) or str(old_inv).strip() in ('', '0')
+                            new_set = new_inv and str(new_inv).strip() not in ('', '0')
+                            if old_empty and new_set:
                                 req_user = original_row.get('request_user')
                                 scl_ref = original_row.get('scl_ref', '')
                                 cliente = original_row.get('cliente', '')
@@ -2998,13 +4389,10 @@ with tab2:
                                 continue
                             old_val = original_row[col]
                             if col == 'factura':
-                                if pd.isna(val) or val == '':
+                                if pd.isna(val) or str(val).strip() == '':
                                     val = None
                                 else:
-                                    try:
-                                        val = int(float(val))
-                                    except (ValueError, TypeError):
-                                        val = None
+                                    val = str(val).strip()
                             elif col == 'nota_de_credito':
                                 if pd.isna(val) or str(val).strip() == '':
                                     val = None
@@ -3095,6 +4483,30 @@ with tab2:
                     finally:
                         release_connection(_conn_su)
 
+        if get_odoo_client() is not None:
+            _scl_sync_col1, _scl_sync_col2 = st.columns([1, 3])
+            with _scl_sync_col1:
+                _scl_sync_days = st.number_input("Sync window (days)", min_value=1, max_value=3650, value=180, key="scl_sync_days")
+            with _scl_sync_col2:
+                st.write("")
+                st.write("")
+                if st.button("🔄 Sync with Odoo", key="odoo_sync_scl"):
+                    with st.spinner("Syncing…"):
+                        _upd, _chk = sync_odoo_payment_status(
+                            "scl_invoice_requests",
+                            invoice_number_col="factura",
+                            days=_scl_sync_days,
+                            credit_note_col="nota_de_credito",
+                            service_billed_col="tipo_documento",
+                        )
+                    st.session_state.pop('df_scl_view', None)
+                    if _upd:
+                        st.session_state['_scl_sync_msg'] = ('success', f"✅ {_upd} record(s) synced.")
+                    elif _chk:
+                        st.session_state['_scl_sync_msg'] = ('info', "All records are up to date.")
+                    else:
+                        st.session_state['_scl_sync_msg'] = ('info', "No Odoo-linked records found for SCL.")
+                    st.rerun()
         if df_scl_view is not None and not df_scl_view.empty:
             _scl_editor_fragment()
         else:
@@ -3103,6 +4515,9 @@ with tab2:
     elif form_type == "AND":
         ensure_anr_tables()
         st.markdown("### AND Invoice History")
+        _anr_sync_msg = st.session_state.pop('_anr_sync_msg', None)
+        if _anr_sync_msg:
+            getattr(st, _anr_sync_msg[0])(_anr_sync_msg[1])
         anr_search_q = st.text_input("Search AND Requests", placeholder="Search by client, reference, oponente...", key="anr_search_q")
         anr_current_search = anr_search_q.strip() if anr_search_q else ""
 
@@ -3171,6 +4586,7 @@ with tab2:
                     "comentarios_adicionales": "Comentarios Adicionales",
                     "factura": st.column_config.NumberColumn("Factura", format="%d"),
                     "nota_de_credito": st.column_config.TextColumn("Nota de Credito"),
+                    "odoo_invoice_number": st.column_config.TextColumn("Odoo Invoice #", disabled=True),
                     "comments": "Comments",
                     "has_attachment": st.column_config.TextColumn("📎", disabled=True, width="small"),
                     "Select": st.column_config.CheckboxColumn("Select", default=False),
@@ -3317,6 +4733,24 @@ with tab2:
                     finally:
                         release_connection(_conn_au)
 
+        if get_odoo_client() is not None:
+            _anr_sync_col1, _anr_sync_col2 = st.columns([1, 3])
+            with _anr_sync_col1:
+                _anr_sync_days = st.number_input("Sync window (days)", min_value=1, max_value=3650, value=180, key="anr_sync_days")
+            with _anr_sync_col2:
+                st.write("")
+                st.write("")
+                if st.button("🔄 Sync with Odoo", key="odoo_sync_anr"):
+                    with st.spinner("Syncing…"):
+                        _upd, _chk = sync_odoo_payment_status("anr_invoice_requests", days=_anr_sync_days)
+                    st.session_state.pop('df_anr_view', None)
+                    if _upd:
+                        st.session_state['_anr_sync_msg'] = ('success', f"✅ {_upd} record(s) synced.")
+                    elif _chk:
+                        st.session_state['_anr_sync_msg'] = ('info', "All records are up to date.")
+                    else:
+                        st.session_state['_anr_sync_msg'] = ('info', "No Odoo-linked records found for AND.")
+                    st.rerun()
         if df_anr_view is not None and not df_anr_view.empty:
             _anr_editor_fragment()
         else:
@@ -3325,6 +4759,9 @@ with tab2:
     elif form_type == "DF":
         ensure_df_tables()
         st.markdown("### DF Invoice History")
+        _df_sync_msg = st.session_state.pop('_df_sync_msg', None)
+        if _df_sync_msg:
+            getattr(st, _df_sync_msg[0])(_df_sync_msg[1])
         df_search_q = st.text_input("Search DF Requests", placeholder="Search by client, reference, siniestro...", key="df_search_q")
         df_current_search = df_search_q.strip() if df_search_q else ""
 
@@ -3395,6 +4832,7 @@ with tab2:
                     "comentarios_tpe": "Comentarios (TPE)",
                     "factura": st.column_config.NumberColumn("Factura", format="%d"),
                     "nota_de_credito": st.column_config.TextColumn("Nota de Credito"),
+                    "odoo_invoice_number": st.column_config.TextColumn("Odoo Invoice #", disabled=True),
                     "comments": "Comments",
                     "has_attachment": st.column_config.TextColumn("📎", disabled=True, width="small"),
                     "Select": st.column_config.CheckboxColumn("Select", default=False),
@@ -3541,6 +4979,24 @@ with tab2:
                     finally:
                         release_connection(_conn_du)
 
+        if get_odoo_client() is not None:
+            _df_sync_col1, _df_sync_col2 = st.columns([1, 3])
+            with _df_sync_col1:
+                _df_sync_days = st.number_input("Sync window (days)", min_value=1, max_value=3650, value=180, key="df_sync_days")
+            with _df_sync_col2:
+                st.write("")
+                st.write("")
+                if st.button("🔄 Sync with Odoo", key="odoo_sync_df"):
+                    with st.spinner("Syncing…"):
+                        _upd, _chk = sync_odoo_payment_status("df_invoice_requests", days=_df_sync_days)
+                    st.session_state.pop('df_df_view', None)
+                    if _upd:
+                        st.session_state['_df_sync_msg'] = ('success', f"✅ {_upd} record(s) synced.")
+                    elif _chk:
+                        st.session_state['_df_sync_msg'] = ('info', "All records are up to date.")
+                    else:
+                        st.session_state['_df_sync_msg'] = ('info', "No Odoo-linked records found for DF.")
+                    st.rerun()
         if df_df_view is not None and not df_df_view.empty:
             _df_editor_fragment()
         else:
@@ -3549,6 +5005,9 @@ with tab2:
     elif form_type == "BA":
         ensure_ba_tables()
         st.markdown("### BA Invoice History")
+        _ba_sync_msg = st.session_state.pop('_ba_sync_msg', None)
+        if _ba_sync_msg:
+            getattr(st, _ba_sync_msg[0])(_ba_sync_msg[1])
         ba_search_q = st.text_input("Search BA Requests", placeholder="Search by client, reference, servicio...", key="ba_search_q")
         ba_current_search = ba_search_q.strip() if ba_search_q else ""
 
@@ -3556,12 +5015,16 @@ with tab2:
             st.session_state.get('ba_last_search') != ba_current_search):
             df_ba_fresh = search_ba_invoice_requests(ba_current_search if ba_current_search else None)
             if df_ba_fresh is not None and not df_ba_fresh.empty:
+                if 'factura' in df_ba_fresh.columns:
+                    df_ba_fresh['factura'] = df_ba_fresh['factura'].apply(
+                        lambda x: str(int(x)) if pd.notna(x) and str(x).strip() not in ('', 'nan') and str(x).replace('.','',1).isdigit() else (str(x).strip() if pd.notna(x) else '')
+                    )
                 def ba_calculate_status(row):
                     cn_num = row.get('nota_de_credito')
                     if pd.notna(cn_num) and str(cn_num).strip() != '' and str(cn_num).strip() != '0':
                         return '🔴 CN Done'
                     inv_num = row.get('factura')
-                    if pd.isna(inv_num) or (pd.notna(inv_num) and float(inv_num) == 0):
+                    if pd.isna(inv_num) or str(inv_num).strip() in ('', '0'):
                         return '⚪ Pending'
                     else:
                         return '🟢 Invoiced'
@@ -3603,8 +5066,9 @@ with tab2:
                     "monto_facturar": "Monto a Facturar",
                     "monto_gastos": "Monto Gastos",
                     "caso_factura_anular": "Caso/Factura a Anular",
-                    "factura": st.column_config.NumberColumn("Factura", format="%d"),
+                    "factura": st.column_config.TextColumn("Factura"),
                     "nota_de_credito": st.column_config.TextColumn("Nota de Credito"),
+                    "odoo_invoice_number": None,
                     "comments": "Comments",
                     "has_attachment": st.column_config.TextColumn("📎", disabled=True, width="small"),
                     "Select": st.column_config.CheckboxColumn("Select", default=False),
@@ -3631,7 +5095,9 @@ with tab2:
                         if 'factura' in changes:
                             old_inv = original_row.get('factura')
                             new_inv = changes['factura']
-                            if (pd.isna(old_inv) or old_inv == 0) and new_inv and new_inv != 0:
+                            old_empty = pd.isna(old_inv) or str(old_inv).strip() in ('', '0')
+                            new_set = new_inv and str(new_inv).strip() not in ('', '0')
+                            if old_empty and new_set:
                                 req_user = original_row.get('request_user')
                                 our_ref = original_row.get('referencia_barbuss', '')
                                 cliente = original_row.get('cliente_cuit', '')
@@ -3750,6 +5216,50 @@ with tab2:
                     finally:
                         release_connection(_conn_bu)
 
+        if get_odoo_client() is not None:
+            _ba_sync_col1, _ba_sync_col2 = st.columns([1, 3])
+            with _ba_sync_col1:
+                _ba_sync_days = st.number_input("Sync window (days)", min_value=1, max_value=3650, value=180, key="ba_sync_days")
+            with _ba_sync_col2:
+                st.write("")
+                st.write("")
+                if st.button("🔄 Sync with Odoo", key="odoo_sync_ba"):
+                    with st.spinner("Syncing…"):
+                        _upd, _chk = sync_odoo_payment_status(
+                            "ba_invoice_requests",
+                            invoice_number_col="factura",
+                            days=_ba_sync_days,
+                            credit_note_col="nota_de_credito",
+                            service_billed_col="tipo_pedido",
+                        )
+                        # Propagate credit note number to the original invoice row
+                        _ba_prop_conn = get_connection()
+                        if _ba_prop_conn:
+                            try:
+                                _ba_prop_cur = _ba_prop_conn.cursor()
+                                _ba_prop_cur.execute("""
+                                    UPDATE ba_invoice_requests AS orig
+                                    SET nota_de_credito = cn.nota_de_credito
+                                    FROM ba_invoice_requests AS cn
+                                    WHERE cn.tipo_pedido ILIKE '%nota%cr%'
+                                      AND cn.nota_de_credito IS NOT NULL
+                                      AND cn.caso_factura_anular IS NOT NULL
+                                      AND orig.factura::TEXT = cn.caso_factura_anular::TEXT
+                                      AND orig.id != cn.id
+                                      AND orig.nota_de_credito IS DISTINCT FROM cn.nota_de_credito
+                                """)
+                                _ba_prop_conn.commit()
+                                _ba_prop_cur.close()
+                            finally:
+                                release_connection(_ba_prop_conn)
+                    st.session_state.pop('df_ba_view', None)
+                    if _upd:
+                        st.session_state['_ba_sync_msg'] = ('success', f"✅ {_upd} record(s) synced.")
+                    elif _chk:
+                        st.session_state['_ba_sync_msg'] = ('info', "All records are up to date.")
+                    else:
+                        st.session_state['_ba_sync_msg'] = ('info', "No Odoo-linked records found for BA.")
+                    st.rerun()
         if df_ba_view is not None and not df_ba_view.empty:
             _ba_editor_fragment()
         else:
@@ -3758,6 +5268,9 @@ with tab2:
     elif form_type == "LIQUIDADORES":
         ensure_liquidadores_tables()
         st.markdown("### LIQUIDADORES Invoice History")
+        _liq_sync_msg = st.session_state.pop('_liq_sync_msg', None)
+        if _liq_sync_msg:
+            getattr(st, _liq_sync_msg[0])(_liq_sync_msg[1])
         liq_search_q = st.text_input("Search LIQUIDADORES Requests", placeholder="Search by client, siniestro, SCL ref, póliza...", key="liq_search_q")
         liq_current_search = liq_search_q.strip() if liq_search_q else ""
 
@@ -3818,6 +5331,7 @@ with tab2:
                     "monto_clp": st.column_config.NumberColumn("Monto CLP", format="%.2f"),
                     "factura": st.column_config.NumberColumn("Factura", format="%d"),
                     "nota_de_credito": st.column_config.TextColumn("Nota de Credito"),
+                    "odoo_invoice_number": st.column_config.TextColumn("Odoo Invoice #", disabled=True),
                     "comments": "Comments",
                     "has_attachment": st.column_config.TextColumn("📎", disabled=True, width="small"),
                     "Select": st.column_config.CheckboxColumn("Select", default=False),
@@ -3962,14 +5476,300 @@ with tab2:
                     finally:
                         release_connection(_conn_lu)
 
+        if get_odoo_client() is not None:
+            _liq_sync_col1, _liq_sync_col2 = st.columns([1, 3])
+            with _liq_sync_col1:
+                _liq_sync_days = st.number_input("Sync window (days)", min_value=1, max_value=3650, value=180, key="liq_sync_days")
+            with _liq_sync_col2:
+                st.write("")
+                st.write("")
+                if st.button("🔄 Sync with Odoo", key="odoo_sync_liq"):
+                    with st.spinner("Syncing…"):
+                        _upd, _chk = sync_odoo_payment_status(
+                            "liq_invoice_requests",
+                            days=_liq_sync_days,
+                            credit_note_col="nota_de_credito",
+                            service_billed_col="tipo_documento",
+                        )
+                        # Propagate credit note number to the original invoice row
+                        _liq_prop_conn = get_connection()
+                        if _liq_prop_conn:
+                            try:
+                                _liq_prop_cur = _liq_prop_conn.cursor()
+                                _liq_prop_cur.execute("""
+                                    UPDATE liq_invoice_requests AS orig
+                                    SET nota_de_credito = cn.nota_de_credito
+                                    FROM liq_invoice_requests AS cn
+                                    WHERE cn.tipo_documento ILIKE '%nota%cr%'
+                                      AND cn.nota_de_credito IS NOT NULL
+                                      AND cn.factura_que_anula IS NOT NULL
+                                      AND orig.odoo_invoice_number = cn.factura_que_anula
+                                      AND orig.id != cn.id
+                                      AND orig.nota_de_credito IS DISTINCT FROM cn.nota_de_credito
+                                """)
+                                _liq_prop_conn.commit()
+                                _liq_prop_cur.close()
+                            finally:
+                                release_connection(_liq_prop_conn)
+                    st.session_state.pop('df_liq_view', None)
+                    if _upd:
+                        st.session_state['_liq_sync_msg'] = ('success', f"✅ {_upd} record(s) synced.")
+                    elif _chk:
+                        st.session_state['_liq_sync_msg'] = ('info', "All records are up to date.")
+                    else:
+                        st.session_state['_liq_sync_msg'] = ('info', "No Odoo-linked records found for LIQUIDADORES.")
+                    st.rerun()
         if df_liq_view is not None and not df_liq_view.empty:
             _liq_editor_fragment()
         else:
             st.info("No LIQUIDADORES invoice requests found.")
 
+    elif False:  # Suite history disabled for prod — restore: change to `elif form_type == "Suite":`
+        ensure_suite_tables()
+        st.markdown("### Suite Invoice History")
+        _suite_sync_msg = st.session_state.pop('_suite_sync_msg', None)
+        if _suite_sync_msg:
+            getattr(st, _suite_sync_msg[0])(_suite_sync_msg[1])
+        suite_search_q = st.text_input("Search Suite Requests", placeholder="Search by client, reference, assured, payer...", key="suite_search_q")
+        suite_current_search = suite_search_q.strip() if suite_search_q else ""
+
+        if ('df_suite_view' not in st.session_state or
+            st.session_state.get('suite_last_search') != suite_current_search):
+            df_suite_fresh = search_suite_invoice_requests(suite_current_search if suite_current_search else None)
+            if df_suite_fresh is not None and not df_suite_fresh.empty:
+                def suite_calculate_status(row):
+                    cn_num = row.get('nota_de_credito')
+                    if pd.notna(cn_num) and str(cn_num).strip() not in ('', '0'):
+                        return '🔴 CN Done'
+                    inv_num = row.get('factura')
+                    if pd.isna(inv_num) or (pd.notna(inv_num) and float(inv_num) == 0):
+                        return '⚪ Pending'
+                    return '🟢 Invoiced'
+                df_suite_fresh['Status'] = df_suite_fresh.apply(suite_calculate_status, axis=1)
+                df_suite_fresh['has_attachment'] = df_suite_fresh['attachment_count'].apply(lambda x: '📎' if x > 0 else '')
+                df_suite_fresh = df_suite_fresh.drop(columns=['attachment_count'], errors='ignore')
+                df_suite_fresh['Select'] = False
+                cols_suite = df_suite_fresh.columns.tolist()
+                for _c in ['Select', 'Status', 'has_attachment']:
+                    if _c in cols_suite:
+                        cols_suite.remove(_c)
+                df_suite_fresh = df_suite_fresh[['Select', 'Status', 'has_attachment'] + cols_suite]
+            st.session_state['df_suite_view'] = df_suite_fresh
+            st.session_state['suite_last_search'] = suite_current_search
+
+        df_suite_view = st.session_state.get('df_suite_view')
+        SUITE_NON_DB_COLUMNS = {'has_attachment', 'Select', 'Status'}
+
+        @st.fragment
+        def _suite_editor_fragment():
+            if user_role == "ADMIN":
+                suite_disabled_cols = ["id", "request_user", "created_at", "Status"]
+            else:
+                suite_editable = {"comments"}
+                suite_disabled_cols = [c for c in df_suite_view.columns if c not in suite_editable and c not in SUITE_NON_DB_COLUMNS]
+
+            edited_suite_df = st.data_editor(
+                df_suite_view,
+                column_config={
+                    "id": None,
+                    "created_at": st.column_config.DatetimeColumn("Created At", format="DD/MM/YYYY HH:mm"),
+                    "request_user": "Email",
+                    "request_date": st.column_config.DateColumn("Request Date", format="DD/MM/YYYY"),
+                    "our_ref": "Our Ref",
+                    "your_ref": "Your Ref",
+                    "client": "Client",
+                    "send_invoice_to": "Send Invoice To",
+                    "recovery_group": "Recovery Group",
+                    "service_type": "Service Type",
+                    "currency": "Currency",
+                    "recovered_amount": st.column_config.NumberColumn("Recovered Amount", format="%.2f"),
+                    "received_amount": st.column_config.NumberColumn("Received Amount", format="%.2f"),
+                    "received_on": st.column_config.DateColumn("Received On", format="DD/MM/YYYY"),
+                    "credited_in": "Credited In",
+                    "barbuss_fees": st.column_config.NumberColumn("Barbuss Fees", format="%.2f"),
+                    "assured": "Assured",
+                    "payer": "Payer",
+                    "transfer_to": "Transfer To",
+                    "specify_conditions": "Specify Conditions",
+                    "comments": "Comments",
+                    "factura": st.column_config.NumberColumn("Factura", format="%d"),
+                    "nota_de_credito": st.column_config.TextColumn("Nota de Credito"),
+                    "odoo_invoice_number": st.column_config.TextColumn("Odoo Invoice #", disabled=True),
+                    "has_attachment": st.column_config.TextColumn("📎", disabled=True, width="small"),
+                    "Select": st.column_config.CheckboxColumn("Select", default=False),
+                },
+                disabled=suite_disabled_cols,
+                use_container_width=True,
+                hide_index=True,
+                key="suite_history_editor"
+            )
+
+            suite_state = st.session_state.get("suite_history_editor", {})
+            suite_edits = suite_state.get("edited_rows", {})
+            if suite_edits and any(c not in SUITE_NON_DB_COLUMNS for ch in suite_edits.values() for c in ch) and suite_edits != st.session_state.get('_suite_last_processed_edits'):
+                st.session_state['_suite_last_processed_edits'] = dict(suite_edits)
+                if 'df_suite_view' in st.session_state:
+                    del st.session_state['df_suite_view']
+                conn = get_connection()
+                cur = conn.cursor()
+                try:
+                    for row_idx, changes in suite_edits.items():
+                        original_row = df_suite_view.iloc[row_idx]
+                        row_id = original_row["id"]
+
+                        if 'factura' in changes:
+                            old_inv = original_row.get('factura')
+                            new_inv = changes['factura']
+                            if (pd.isna(old_inv) or old_inv == 0) and new_inv and new_inv != 0:
+                                req_user = original_row.get('request_user')
+                                our_ref = original_row.get('our_ref', '')
+                                client = original_row.get('client', '')
+                                if req_user:
+                                    send_invoice_ready_notification(req_user, new_inv, our_ref, client)
+
+                        if 'nota_de_credito' in changes:
+                            old_cn = original_row.get('nota_de_credito')
+                            new_cn = changes['nota_de_credito']
+                            if (pd.isna(old_cn) or str(old_cn).strip() in ('', '0')) and new_cn and str(new_cn).strip() not in ('', '0'):
+                                req_user = original_row.get('request_user')
+                                our_ref = original_row.get('our_ref', '')
+                                client = original_row.get('client', '')
+                                if req_user:
+                                    send_credit_note_ready_notification(req_user, new_cn, our_ref, client)
+
+                        for col, val in changes.items():
+                            if col in SUITE_NON_DB_COLUMNS:
+                                continue
+                            old_val = original_row[col]
+                            if col == 'factura':
+                                if pd.isna(val) or val == '':
+                                    val = None
+                                else:
+                                    try:
+                                        val = int(float(val))
+                                    except (ValueError, TypeError):
+                                        val = None
+                            elif col == 'nota_de_credito':
+                                if pd.isna(val) or str(val).strip() == '':
+                                    val = None
+                                else:
+                                    val = str(val).strip()
+                            log_audit("suite_invoice_requests", col, row_id, old_val, val)
+                            cur.execute(f"UPDATE suite_invoice_requests SET {col} = %s WHERE id = %s", (safe_cast(val), safe_cast(row_id)))
+                    conn.commit()
+                    st.toast("Changes saved automatically!", icon="✅")
+                except Exception as e:
+                    st.error(f"Update Error: {e}")
+                finally:
+                    cur.close()
+                    conn.close()
+
+            st.divider()
+            st.markdown("#### 📎 Download Suite Attachments")
+            import zipfile as _zipfile_suite, io as _io_suite
+            _sel_suite = edited_suite_df[edited_suite_df['Select'] == True] if 'Select' in edited_suite_df.columns else pd.DataFrame()
+            _sel_suite_ids = [int(r) for r in _sel_suite['id'].tolist()] if not _sel_suite.empty else []
+            if st.button('📥 Download Attachments for Selected Rows', key='dl_suite_sel_btn', disabled=len(_sel_suite_ids) == 0):
+                _conn_sz = get_connection()
+                if _conn_sz:
+                    try:
+                        _cur_sz = _conn_sz.cursor()
+                        _cur_sz.execute(
+                            'SELECT sa.attachment_name, sa.attachment_data, sr.our_ref '
+                            'FROM suite_invoice_attachments sa '
+                            'JOIN suite_invoice_requests sr ON sa.suite_invoice_request_id = sr.id '
+                            'WHERE sr.id = ANY(%s) ORDER BY sr.our_ref, sa.attachment_number',
+                            (_sel_suite_ids,)
+                        )
+                        _rows_sz = _cur_sz.fetchall()
+                        if _rows_sz:
+                            _buf_s = _io_suite.BytesIO()
+                            with _zipfile_suite.ZipFile(_buf_s, 'w', _zipfile_suite.ZIP_DEFLATED) as _zf_s:
+                                for _an, _ad, _ref in _rows_sz:
+                                    _safe = str(_ref).replace('/', '_') if _ref else 'unknown'
+                                    _zf_s.writestr(f'{_safe}/{_an}', bytes(_ad))
+                            st.session_state['dl_suite_zip_bytes'] = _buf_s.getvalue()
+                            st.session_state['dl_suite_zip_refs'] = '_'.join(sorted(set(str(r).replace('/', '_') for r in _sel_suite['our_ref'].tolist()))) if not _sel_suite.empty else 'suite_attachments'
+                            st.rerun()
+                        else:
+                            st.warning('No attachments found for selected rows.')
+                        _cur_sz.close()
+                    except Exception as _esz:
+                        st.error(f'ZIP Error: {_esz}')
+                    finally:
+                        release_connection(_conn_sz)
+            if st.session_state.get('dl_suite_zip_bytes'):
+                _suite_zip_refs = st.session_state.get('dl_suite_zip_refs', 'suite_attachments')
+                def _clear_suite_zip():
+                    st.session_state.pop('dl_suite_zip_bytes', None)
+                    st.session_state.pop('dl_suite_zip_refs', None)
+                st.download_button(label='⬇️ Download ZIP', data=st.session_state['dl_suite_zip_bytes'], file_name=f'{_suite_zip_refs}.zip', mime='application/zip', key='dl_suite_zip_btn', on_click=_clear_suite_zip)
+
+            st.divider()
+            st.markdown("#### 📤 Upload Attachments to Selected Rows")
+            _suite_upload_files = st.file_uploader(
+                "Select files to attach", type=["pdf", "png", "jpg", "jpeg", "doc", "docx", "xls", "xlsx"],
+                key="suite_upload_att", accept_multiple_files=True
+            )
+            if st.button('📤 Upload to Selected Rows', key='ul_suite_btn', disabled=len(_sel_suite_ids) == 0 or not _suite_upload_files):
+                _conn_su = get_connection()
+                if _conn_su:
+                    try:
+                        _cur_su = _conn_su.cursor()
+                        _total = 0
+                        for _rid in _sel_suite_ids:
+                            for _uf in _suite_upload_files:
+                                _uf.seek(0)
+                                _cur_su.execute("SELECT COALESCE(MAX(attachment_number), 0) + 1 FROM suite_invoice_attachments WHERE suite_invoice_request_id = %s", (_rid,))
+                                _next_num = _cur_su.fetchone()[0]
+                                _cur_su.execute(
+                                    "INSERT INTO suite_invoice_attachments (suite_invoice_request_id, attachment_number, attachment_name, attachment_data) VALUES (%s, %s, %s, %s)",
+                                    (_rid, _next_num, _uf.name, psycopg2.Binary(_uf.read()))
+                                )
+                                _total += 1
+                        _conn_su.commit()
+                        _cur_su.close()
+                        st.success(f"✅ Uploaded {_total} file(s) to {len(_sel_suite_ids)} row(s)")
+                        st.rerun()
+                    except Exception as _esu:
+                        st.error(f'Upload Error: {_esu}')
+                    finally:
+                        release_connection(_conn_su)
+
+        if get_odoo_client() is not None:
+            _suite_sync_col1, _suite_sync_col2 = st.columns([1, 3])
+            with _suite_sync_col1:
+                _suite_sync_days = st.number_input("Sync window (days)", min_value=1, max_value=3650, value=180, key="suite_sync_days")
+            with _suite_sync_col2:
+                st.write("")
+                st.write("")
+                if st.button("🔄 Sync with Odoo", key="odoo_sync_suite"):
+                    with st.spinner("Syncing…"):
+                        _upd, _chk = sync_odoo_payment_status(
+                            "suite_invoice_requests",
+                            days=_suite_sync_days,
+                            credit_note_col="nota_de_credito",
+                            service_billed_col="service_type",
+                        )
+                    st.session_state.pop('df_suite_view', None)
+                    if _upd:
+                        st.session_state['_suite_sync_msg'] = ('success', f"✅ {_upd} record(s) synced.")
+                    elif _chk:
+                        st.session_state['_suite_sync_msg'] = ('info', "All records are up to date.")
+                    else:
+                        st.session_state['_suite_sync_msg'] = ('info', "No Odoo-linked records found for Suite.")
+                    st.rerun()
+        if df_suite_view is not None and not df_suite_view.empty:
+            _suite_editor_fragment()
+        else:
+            st.info("No Suite invoice requests found.")
+
     df_view = None
     if form_type == "Global - UK - South Africa":
         st.markdown("### Invoice Management History")
+        _global_sync_msg = st.session_state.pop('_global_sync_msg', None)
+        if _global_sync_msg:
+            getattr(st, _global_sync_msg[0])(_global_sync_msg[1])
         filter_col0, filter_col1, filter_col2, filter_col3 = st.columns([1.5, 2.5, 1, 1])
         with filter_col0:
             search_by_label = st.selectbox("Search by", list(INVOICE_SEARCH_FIELDS.keys()), key="inv_search_by")
@@ -4003,7 +5803,7 @@ with tab2:
                     if pd.notna(cn_num) and str(cn_num).strip() != '' and str(cn_num).strip() != '0':
                         return '🔴 CN Done'
                     inv_num = row.get('invoice_number')
-                    if pd.isna(inv_num) or (pd.notna(inv_num) and float(inv_num) == 0):
+                    if pd.isna(inv_num) or str(inv_num).strip() in ('', '0'):
                         return '⚪ Pending'
                     else:
                         return '🟢 Invoiced'
@@ -4074,7 +5874,7 @@ with tab2:
                 "recovered_amount": st.column_config.NumberColumn("Recovered Amount", format="%.2f"),
                 "received_amount": st.column_config.NumberColumn("Received Amount", format="%.2f"),
                 "invoiced_amount": st.column_config.NumberColumn("Invoiced Amount", format="%.2f"),
-                "invoice_number": st.column_config.NumberColumn("Invoice Number", format="%d"),
+                "invoice_number": st.column_config.TextColumn("Invoice Number"),
                 "barbuss_fees": st.column_config.NumberColumn("Barbuss Fees", format="%.2f"),
                 "surveyor_fees": st.column_config.NumberColumn("Surveyor Fees", format="%.2f"),
                 "adjustment_fees": st.column_config.NumberColumn("Adjustment Fees", format="%.2f"),
@@ -4104,6 +5904,7 @@ with tab2:
                 "general_comments": "General Comments",
                 "additional_comments": "Additional Comments",
                 "comments": "Comments",
+                "odoo_invoice_number": None,
                 "attachment_list": None,
                 "has_attachment": st.column_config.TextColumn("Has Attachment", disabled=True, width="small"),
                 "Select": st.column_config.CheckboxColumn("Select", default=False),
@@ -4252,6 +6053,50 @@ with tab2:
                 finally:
                     release_connection(_conn_gu)
 
+    if get_odoo_client() is not None:
+        _global_sync_col1, _global_sync_col2 = st.columns([1, 3])
+        with _global_sync_col1:
+            _global_sync_days = st.number_input("Sync window (days)", min_value=1, max_value=3650, value=180, key="global_sync_days")
+        with _global_sync_col2:
+            st.write("")
+            st.write("")
+            if st.button("🔄 Sync with Odoo", key="odoo_sync_global"):
+                with st.spinner("Syncing…"):
+                    _upd, _chk = sync_odoo_payment_status(
+                        "invoice_requests",
+                        invoice_number_col="invoice_number",
+                        days=_global_sync_days,
+                        credit_note_col="credit_note_number",
+                        service_billed_col="service_billed",
+                    )
+                    # Propagate credit_note_number to the original invoice row
+                    _prop_conn = get_connection()
+                    if _prop_conn:
+                        try:
+                            _prop_cur = _prop_conn.cursor()
+                            _prop_cur.execute("""
+                                UPDATE invoice_requests AS orig
+                                SET credit_note_number = cn.credit_note_number
+                                FROM invoice_requests AS cn
+                                WHERE cn.service_billed = 'CREDIT NOTE'
+                                  AND cn.credit_note_number IS NOT NULL
+                                  AND cn.cancels_invoice IS NOT NULL
+                                  AND orig.invoice_number = cn.cancels_invoice
+                                  AND orig.id != cn.id
+                                  AND orig.credit_note_number IS DISTINCT FROM cn.credit_note_number
+                            """)
+                            _prop_conn.commit()
+                            _prop_cur.close()
+                        finally:
+                            release_connection(_prop_conn)
+                st.session_state.pop('df_view_invoice', None)
+                if _upd:
+                    st.session_state['_global_sync_msg'] = ('success', f"✅ {_upd} record(s) synced.")
+                elif _chk:
+                    st.session_state['_global_sync_msg'] = ('info', "All records are up to date.")
+                else:
+                    st.session_state['_global_sync_msg'] = ('info', "No Odoo-linked records found for Global.")
+                st.rerun()
     if df_view is not None and not df_view.empty:
         _invoice_editor_fragment()
 
@@ -4326,6 +6171,47 @@ with tab2:
                     st.error(e)
                 finally:
                     conn.close()
+
+            st.divider()
+            st.subheader("Odoo Sync")
+
+            ODOO_SYNC_TABLES = {
+                "Global":       "invoice_requests",
+                "SCL":          "scl_invoice_requests",
+                "AND":          "anr_invoice_requests",
+                "DF":           "df_invoice_requests",
+                "BA":           "ba_invoice_requests",
+                "LIQUIDADORES": "liq_invoice_requests",
+                "Suite":        "suite_invoice_requests",
+            }
+
+            st.info("Use the **🔄 Sync with Odoo** button in each form's history section to sync that form.")
+
+            # Show records that have an odoo_move_id for quick overview
+            with st.expander("Odoo-linked invoices overview", expanded=False):
+                overview_region = st.selectbox(
+                    "View region",
+                    list(ODOO_SYNC_TABLES.keys()),
+                    key="odoo_overview_region",
+                )
+                overview_table = ODOO_SYNC_TABLES[overview_region]
+                conn = get_connection()
+                if conn:
+                    try:
+                        df_odoo = pd.read_sql(
+                            f"SELECT id, request_user, odoo_move_id, odoo_payment_state, created_at "
+                            f"FROM {overview_table} WHERE odoo_move_id IS NOT NULL "
+                            f"ORDER BY created_at DESC LIMIT 100",
+                            conn,
+                        )
+                        if not df_odoo.empty:
+                            st.dataframe(df_odoo, use_container_width=True, hide_index=True)
+                        else:
+                            st.info(f"No Odoo-linked records in {overview_region}.")
+                    except Exception as e:
+                        st.error(f"Error: {e}")
+                    finally:
+                        conn.close()
 
     # =============================================================================
     # TAB 6: PAYMENTS TRACKER
@@ -4898,6 +6784,175 @@ if st.session_state.get("show_support_form", False):
                     st.info("Please ensure your .streamlit/secrets.toml file contains:\n\n[jira]\napi_key = \"your-api-key\"\naccount_id = \"712020:b5daed76-80c0-48d9-abf9-5e44629c3829\"\nemail = \"your-email@barbuss.com\"")
                 except Exception as e:
                     st.error(f"Error submitting ticket: {e}")
+
+# =============================================================================
+# TAB FAKE API: Suite CRM data simulator (populates suite_lander)
+# =============================================================================
+
+if False:  # FAKE API disabled for prod — restore: change to `if user_role == "ADMIN":` and add tab_fake_api back to st.tabs()
+    with tab_fake_api:
+        st.subheader("Fake API — Suite CRM Simulator")
+        st.info(
+            "This tab simulates the Suite CRM API by writing records directly into **suite_lander**. "
+            "Use it to test the Import button in the Suite invoice form. "
+            "Remove or restrict this tab once the real API is integrated."
+        )
+
+        fa1, fa2 = st.columns([1, 1])
+
+        # ── LEFT: Add / upsert a record ──────────────────────────────────────
+        with fa1:
+            st.markdown("#### Add / Update a record")
+            with st.form("fake_api_form", clear_on_submit=True):
+                fa_our_ref        = st.text_input("OUR REFERENCE *", key="fa_our_ref")
+                fa_your_ref       = st.text_input("YOUR REFERENCE", key="fa_your_ref")
+                fa_client         = st.text_input("CLIENT", key="fa_client")
+                fa_send_to        = st.text_input("SEND INVOICE TO", key="fa_send_to")
+                fa_rec_group      = st.text_input("RECOVERY GROUP", key="fa_rec_group")
+                fa_service_type   = st.text_input("SERVICE TYPE", key="fa_service_type")
+                fa_currency       = st.selectbox("CURRENCY", ["USD", "EUR", "GBP", "ARS", "CLP", "COP", "BRL", "MXN", "ZAR", "OTHER"], key="fa_currency")
+                fa_request_date   = st.date_input("REQUEST DATE", value=None, key="fa_request_date")
+                fa_recovered_amt  = st.number_input("RECOVERED AMOUNT", format="%.2f", key="fa_recovered_amt")
+                fa_received_amt   = st.number_input("RECEIVED AMOUNT", format="%.2f", key="fa_received_amt")
+                fa_received_on    = st.date_input("RECEIVED ON", value=None, key="fa_received_on")
+                fa_credited_in    = st.text_input("CREDITED IN", key="fa_credited_in")
+                fa_barbuss_fees   = st.number_input("BARBUSS FEES", format="%.2f", key="fa_barbuss_fees")
+                fa_assured        = st.text_input("ASSURED", key="fa_assured")
+                fa_payer          = st.text_input("PAYER", key="fa_payer")
+                fa_transfer_to    = st.text_input("TRANSFER TO", key="fa_transfer_to")
+                fa_conditions     = st.text_area("SPECIFY CONDITIONS", key="fa_conditions", height=80)
+                fa_comments       = st.text_area("COMMENTS", key="fa_comments", height=80)
+
+                if st.form_submit_button("Save to suite_lander", type="primary"):
+                    if not fa_our_ref or not fa_our_ref.strip():
+                        st.warning("Our Reference is required.")
+                    else:
+                        ensure_suite_lander_table()
+                        _fa_conn = get_connection()
+                        if _fa_conn:
+                            try:
+                                _fa_cur = _fa_conn.cursor()
+                                # Upsert: update if our_ref already exists, insert otherwise
+                                _fa_cur.execute("SELECT id FROM suite_lander WHERE our_ref ILIKE %s LIMIT 1", (fa_our_ref.strip(),))
+                                _existing = _fa_cur.fetchone()
+                                if _existing:
+                                    _fa_cur.execute("""
+                                        UPDATE suite_lander SET
+                                            updated_at = CURRENT_TIMESTAMP,
+                                            request_user = %s, request_date = %s,
+                                            your_ref = %s, client = %s, send_invoice_to = %s,
+                                            recovery_group = %s, service_type = %s, currency = %s,
+                                            recovered_amount = %s, received_amount = %s, received_on = %s,
+                                            credited_in = %s, barbuss_fees = %s, assured = %s, payer = %s,
+                                            transfer_to = %s, specify_conditions = %s, comments = %s
+                                        WHERE our_ref ILIKE %s
+                                    """, (
+                                        current_user, fa_request_date,
+                                        fa_your_ref, fa_client, fa_send_to,
+                                        fa_rec_group, fa_service_type, fa_currency,
+                                        safe_cast(fa_recovered_amt), safe_cast(fa_received_amt), fa_received_on,
+                                        fa_credited_in, safe_cast(fa_barbuss_fees), fa_assured, fa_payer,
+                                        fa_transfer_to, fa_conditions or None, fa_comments or None,
+                                        fa_our_ref.strip()
+                                    ))
+                                    st.success(f"Record **{fa_our_ref.strip()}** updated.")
+                                else:
+                                    _fa_cur.execute("""
+                                        INSERT INTO suite_lander (
+                                            request_user, request_date, our_ref, your_ref, client,
+                                            send_invoice_to, recovery_group, service_type, currency,
+                                            recovered_amount, received_amount, received_on, credited_in,
+                                            barbuss_fees, assured, payer, transfer_to,
+                                            specify_conditions, comments
+                                        ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                                    """, (
+                                        current_user, fa_request_date, fa_our_ref.strip(), fa_your_ref, fa_client,
+                                        fa_send_to, fa_rec_group, fa_service_type, fa_currency,
+                                        safe_cast(fa_recovered_amt), safe_cast(fa_received_amt), fa_received_on,
+                                        fa_credited_in, safe_cast(fa_barbuss_fees), fa_assured, fa_payer,
+                                        fa_transfer_to, fa_conditions or None, fa_comments or None
+                                    ))
+                                    st.success(f"Record **{fa_our_ref.strip()}** created.")
+                                _fa_conn.commit()
+                                _fa_cur.close()
+                                if 'fa_lander_view' in st.session_state:
+                                    del st.session_state['fa_lander_view']
+                                st.rerun()
+                            except Exception as _fa_e:
+                                st.error(f"Error: {_fa_e}")
+                            finally:
+                                release_connection(_fa_conn)
+
+        # ── RIGHT: View & delete existing records ────────────────────────────
+        with fa2:
+            st.markdown("#### Existing suite_lander records")
+
+            if st.button("Refresh", key="fa_refresh_btn"):
+                if 'fa_lander_view' in st.session_state:
+                    del st.session_state['fa_lander_view']
+                st.rerun()
+
+            if 'fa_lander_view' not in st.session_state:
+                ensure_suite_lander_table()
+                _fv_conn = get_connection()
+                if _fv_conn:
+                    try:
+                        _fa_df = pd.read_sql(
+                            "SELECT id, our_ref, client, recovery_group, currency, "
+                            "recovered_amount, request_date, updated_at "
+                            "FROM suite_lander ORDER BY updated_at DESC LIMIT 200",
+                            _fv_conn
+                        )
+                        st.session_state['fa_lander_view'] = _fa_df
+                    except Exception as _fv_e:
+                        st.error(f"Error loading records: {_fv_e}")
+                        st.session_state['fa_lander_view'] = pd.DataFrame()
+                    finally:
+                        release_connection(_fv_conn)
+
+            _fa_df = st.session_state.get('fa_lander_view', pd.DataFrame())
+            if not _fa_df.empty:
+                _fa_display = _fa_df.copy()
+                _fa_display.insert(0, 'Delete', False)
+                _fa_edited = st.data_editor(
+                    _fa_display,
+                    column_config={
+                        "id": None,
+                        "Delete": st.column_config.CheckboxColumn("🗑️", default=False, width="small"),
+                        "our_ref": "Our Ref",
+                        "client": "Client",
+                        "recovery_group": "Recovery Group",
+                        "currency": "Currency",
+                        "recovered_amount": st.column_config.NumberColumn("Recovered Amt", format="%.2f"),
+                        "request_date": st.column_config.DateColumn("Request Date", format="DD/MM/YYYY"),
+                        "updated_at": st.column_config.DatetimeColumn("Last Updated", format="DD/MM/YYYY HH:mm"),
+                    },
+                    disabled=["our_ref", "client", "recovery_group", "currency", "recovered_amount", "request_date", "updated_at"],
+                    hide_index=True,
+                    use_container_width=True,
+                    key="fa_lander_editor"
+                )
+                _to_delete = _fa_edited[_fa_edited['Delete'] == True]
+                if not _to_delete.empty:
+                    if st.button(f"Delete {len(_to_delete)} selected record(s)", type="primary", key="fa_delete_btn"):
+                        _del_ids = [int(r) for r in _to_delete['id'].tolist()]
+                        _del_conn = get_connection()
+                        if _del_conn:
+                            try:
+                                _del_cur = _del_conn.cursor()
+                                _del_cur.execute("DELETE FROM suite_lander WHERE id = ANY(%s)", (_del_ids,))
+                                _del_conn.commit()
+                                _del_cur.close()
+                                st.success(f"Deleted {len(_del_ids)} record(s).")
+                                if 'fa_lander_view' in st.session_state:
+                                    del st.session_state['fa_lander_view']
+                                st.rerun()
+                            except Exception as _del_e:
+                                st.error(f"Delete error: {_del_e}")
+                            finally:
+                                release_connection(_del_conn)
+            else:
+                st.info("No records in suite_lander yet.")
 
 # =============================================================================
 # VERSION FOOTER

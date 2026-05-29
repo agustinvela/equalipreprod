@@ -120,11 +120,63 @@ View historical incoming transfers (processed).
 2. Click **Download Attachments for Selected Rows**
 3. Click **Download ZIP** to save
 
+## Odoo Integration
+
+### Overview
+Equali pushes draft invoices to Odoo 17 Cloud via JSON-RPC and syncs payment statuses back. The integration is **optional** — if Odoo credentials are not configured, the app works normally without it.
+
+### Architecture
+```
+Invoice Submitted ──> push_invoice_to_odoo() ──> Odoo JSON-RPC (account.move create)
+                                                       │
+Admin "Sync" button  <── sync_odoo_payment_status() <──┘  (reads payment_state)
+```
+
+### Configuration
+Credentials are resolved in order:
+1. **Streamlit Secrets** — `.streamlit/secrets.toml` under `[odoo]`
+2. **Environment variables** — `ODOO_URL`, `ODOO_DB`, `ODOO_USERNAME`, `ODOO_API_KEY`
+
+See `.env.sample` for the required variables.
+
+### Database Columns (auto-migrated)
+Every invoice table (`invoice_requests`, `scl_invoice_requests`, `anr_invoice_requests`, `df_invoice_requests`, `ba_invoice_requests`, `liq_invoice_requests`) gets two columns added at startup via `ensure_odoo_columns()`:
+- `odoo_move_id INTEGER` — Odoo `account.move` ID
+- `odoo_payment_state VARCHAR(50)` — last synced payment state (`not_paid`, `in_payment`, `paid`, etc.)
+
+### Push Flow (per form submission)
+After the local DB commit and email notification, each regional form calls:
+```python
+odoo_move_id = push_invoice_to_odoo(region, request_data, new_id)
+if odoo_move_id:
+    cur.execute("UPDATE <table> SET odoo_move_id = %s WHERE id = %s", (odoo_move_id, new_id))
+    conn.commit()
+```
+
+### Sync-Back (Admin UI)
+In **Tab 5 → Odoo Sync**, admins can:
+- Select a region (or ALL) and click **Sync Payment Status from Odoo**
+- View all Odoo-linked invoices in the collapsible overview
+
+`sync_odoo_payment_status()` reads `payment_state` and `name` from Odoo and updates `odoo_payment_state` and `factura` columns locally.
+
+### Entity Mapping
+`ODOO_ENTITY_MAP` (near line 529) maps each region to Odoo IDs (`partner_id`, `product_id`, `journal_id`, `account_id`). These must be filled in with real Odoo record IDs before the push will create invoices.
+
+### Key Classes & Functions
+| Symbol | Purpose |
+|--------|---------|
+| `_OdooClient` | Minimal JSON-RPC client (authenticate, execute_kw, create/read invoice, get currency) |
+| `get_odoo_client()` | Returns configured client or `None` |
+| `push_invoice_to_odoo(region, data, local_id)` | Creates draft `account.move` in Odoo, returns move ID |
+| `sync_odoo_payment_status(table, id_col)` | Bulk-reads payment state from Odoo, updates local DB |
+| `ensure_odoo_columns()` | Idempotent DDL migration run at startup |
+
 ## Dev Mode
 Set `DEV_MODE=true` to bypass Microsoft auth. Set `DEV_USER_EMAIL` for fake identity.
 
 ## Key Files
 - `Equali.py` - Main application
-- `.env` - Local environment variables
+- `.env` / `.env.sample` - Local environment variables
 - `requirements.txt` - Python dependencies
 - `.streamlit/secrets.toml` - Production secrets (Streamlit Cloud)
